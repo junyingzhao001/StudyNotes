@@ -1,5 +1,11 @@
 # 项目三：TCP 任务服务
 
+## 先跑通最小场景
+
+这是综合任务书。依次运行 [frame_parser](../../examples/frame_parser.cpp)、[frame_tests](../../examples/frame_tests.cpp) 和 [tcp_local](../../examples/37_tcp.cpp)。前两个验证消息分帧，最后一个在 macOS 或 Linux 本机完成一次 ping 和 pong。起步示例使用 POSIX socket。下面的 Asio 服务和 JSON 解析需要额外接入依赖。
+
+先按[第 43 篇](../../docs/43-综合项目网络任务服务.md)加入一条 list 请求。再复用[项目一](../01-task-cli/README.md)的任务规则，注意同一份任务状态不能由多个工作线程无同步地更新。
+
 ## 这个项目练什么
 
 把 Asio、消息分帧、超时、类生命周期、任务执行器、文件持久化、日志和集成测试连起来。

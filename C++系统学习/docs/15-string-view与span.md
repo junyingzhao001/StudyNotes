@@ -2,58 +2,28 @@
 
 [返回学习地图](../README.md) · [上一篇](14-模板与concepts.md) · [下一篇](16-顺序容器.md)
 
-## 先说这篇讲什么
+**批量导入命令时，想只看 `add` 后面的任务标题，同时保留原始命令。** 可以把字符串想象成一张纸，`string_view` 是盖在纸上的取景框。移动框不会剪掉原文。
 
-这篇区分拥有数据的容器和不拥有数据的视图，并说明文本长度为什么不等于用户看到的字符数。
+## 一次预览三条命令
 
-## 它有什么用
-
-解析器、网络库和 C API 常希望只读一段现有数据而不复制。视图很轻，但不会替你延长底层数据生命。
-
-## 要解决的问题
-
-返回指向临时 string 的 string_view 会立即悬空；按字节截断 UTF-8 还可能切开一个字符。
-
-## 先把几个词说清楚
-
-- **拥有者**：真正存放字符或元素的对象
-- **视图**：只记录地址和长度的轻量借用
-- **UTF-8**：一种变长编码，一个可见字符可能占多个字节
-
-## 一个案例
-
-parseCommand 只在调用期间读取输入，因此接收 string_view；它不能把 view 保存到比原 string 更久的对象中。
+运行 **command_view**，打开 [15_command.cpp](../examples/15_command.cpp)。`main` 把一组字符串交给 `preview`。中间的 `list` 被跳过，另外两条只显示标题。
 
 ```cpp
-bool startsWith(std::string_view text,
-                std::string_view prefix) {
-    return text.starts_with(prefix);
-}
+std::string_view text = line;
+if (!text.starts_with("add ")) continue;
+text.remove_prefix(4);
 ```
 
-## 常用 API 和作用
+`starts_with` 先确认前四个字节是 `add `，连空格一起算。`remove_prefix(4)` 把起点向后挪四个字节。直接去掉超过视图长度的前缀会出错，所以检查有必要。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `std::string` | 拥有并管理可修改字符 |
-| `std::string_view` | 只读字符视图，不保证零结尾 |
-| `std::span<T>` | 连续 T 元素的视图 |
-| `data/size/c_str` | 取得地址、长度或零结尾 C 字符串 |
+| 类型 | 这里保存什么 | 是否拥有数据 |
+| --- | --- | --- |
+| `std::string` | 一条完整命令 | 有自己的字符数据 |
+| `std::string_view` | 一段字符的起点和长度 | 借用一条命令中的字符 |
+| `std::span<const std::string>` | 一串连续字符串对象的起点和数量 | 借用整个数组，只能通过它读取 |
 
-## 怎么验证自己真的理解了
+## 读输出，检查两个容易误会的地方
 
-传入 string、字符串字面量和子串视图。再写一个返回局部 string_view 的错误版本，用注释解释为什么不能调用。
+`Learn C++ (9 bytes)`、`你好 (6 bytes)` 说明当前 UTF-8 文本的 `size()` 数的是字节。`original: add Learn C++` 说明第一条命令仍然完整。`string_view` 末尾也未必有 C 字符串需要的 `\0`。
 
-## 常见坑
-
-- string_view::data() 不保证末尾有 `\0`。
-- 修改或销毁原 string 可能让 view 失效。
-- size 返回字节/代码单元数量，不是用户看到的字符数量。
-
-## 马上动手
-
-实现一个接收 span<const int> 的 sum，让 array 和 vector 都能调用。
-
-## 学完标准
-
-能区分拥有者和视图，并为每个 view 标出有效期。
+把 `preview(lines)` 改成 `preview(std::span{lines}.first(2))`，中文标题应消失。如果要把预览结果留到原始数组销毁后再用，先用 `std::string{text}` 复制内容。

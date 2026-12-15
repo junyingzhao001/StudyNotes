@@ -1,68 +1,59 @@
 #include <condition_variable>
-#include <functional>
 #include <iostream>
 #include <mutex>
 #include <queue>
 #include <thread>
 
-class TaskQueue {
+class PrintQueue {
 public:
-    TaskQueue() : worker_{[this] { run(); }} {}
-
-    ~TaskQueue() {
+    bool submit(int id) {
         {
             std::lock_guard lock{mutex_};
-            stopping_ = true;
+            if (closed_ || jobs_.size() >= 3) return false;
+            jobs_.push(id);
         }
         ready_.notify_one();
-        worker_.join();
+        return true;
     }
 
-    void submit(std::function<void()> task) {
+    void close() {
         {
             std::lock_guard lock{mutex_};
-            tasks_.push(std::move(task));
+            closed_ = true;
         }
-        ready_.notify_one();
+        ready_.notify_all();
+    }
+
+    void run() {
+        for (;;) {
+            int id;
+            {
+                std::unique_lock lock{mutex_};
+                ready_.wait(lock, [this] { return closed_ || !jobs_.empty(); });
+                if (jobs_.empty()) return; // 醒来仍为空，说明已经关闭
+                id = jobs_.front();
+                jobs_.pop();
+            }
+            std::cout << "printed: " << id << '\n'; // 离开锁的范围后才打印
+        }
     }
 
 private:
-    void run() {
-        for (;;) {
-            std::function<void()> task;
-            {
-                std::unique_lock lock{mutex_};
-                ready_.wait(lock, [this] {
-                    return stopping_ || !tasks_.empty();
-                });
-                if (stopping_ && tasks_.empty()) return;
-                task = std::move(tasks_.front());
-                tasks_.pop();
-            }
-            task();
-        }
-    }
-
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::queue<std::function<void()>> tasks_;
-    bool stopping_{false};
-    std::thread worker_;
+    std::queue<int> jobs_;
+    bool closed_ = false;
 };
 
 int main() {
-    int sum{};
-    std::mutex sumMutex;
-    {
-        TaskQueue queue;
-        queue.submit([&] {
-            std::lock_guard lock{sumMutex};
-            sum += 1;
-        });
-        queue.submit([&] {
-            std::lock_guard lock{sumMutex};
-            sum += 2;
-        });
-    }
-    std::cout << "sum: " << sum << '\n';
+    PrintQueue queue;
+    queue.submit(101);
+    queue.submit(102);
+    queue.submit(103);
+    const bool full = !queue.submit(104); // 先填满再启动，结果可重复
+    std::jthread printer{[&] { queue.run(); }};
+    queue.close();
+    printer.join();
+    std::cout << std::boolalpha << "full rejected: " << full << '\n';
+    std::cout << "closed rejected: " << !queue.submit(105) << '\n';
 }

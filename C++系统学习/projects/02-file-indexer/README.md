@@ -1,5 +1,11 @@
 # 项目二：并发文件索引器
 
+## 从能运行的示例开始
+
+这是进阶任务书。先在 CLion 运行 [file_index](../../examples/32_index.cpp)，确认 4 个文件中有 2 个 cpp。当前数据来自两组固定文件名。第一步把输入换成一个自己创建的练习目录，用 `std::filesystem::recursive_directory_iterator` 遍历，先用单线程得到基准结果。
+
+在目录里放一个 3 字节的 `a.cpp` 和一个 2 字节的 `sub/b.h`。验收时应得到 2 个文件、5 字节、两种扩展名各 1 个。再参考 [thread_queue](../../examples/thread_queue.cpp) 给队列设上限，参考 [stop_export](../../examples/29_stop.cpp) 定义何时停止接收文件。
+
 ## 这个项目练什么
 
 把 filesystem、任务队列、线程池、future、取消、锁和结果合并连起来。

@@ -2,59 +2,27 @@
 
 [返回学习地图](../README.md) · [上一篇](36-Asio执行模型.md) · [下一篇](38-消息边界超时与背压.md)
 
-## 先说这篇讲什么
+**在 CLion 点一次 Run，自己给自己发一次 TCP 请求。** 你会看到连接建立、分多次收取一条消息，以及响应怎样沿着同一条连接返回。无需先启动外部服务。
 
-这篇讲服务端 accept、客户端 connect，以及怎样正确完成读写而不是假设一次操作传完全部数据。
+## 先运行 tcp_local
 
-## 它有什么用
+macOS 和 Linux 下选择 **tcp_local**，打开 [37_tcp.cpp](../examples/37_tcp.cpp)。控制台应出现 `server got: ping` 和 `client got: pong`。程序只监听 `127.0.0.1`，端口填 0 让系统分配。客户端和服务端在同一进程中按顺序执行。
 
-TCP 服务的核心是连接生命周期。每个连接需要自己的 socket、输入缓冲、输出队列和错误处理。
-
-## 要解决的问题
-
-socket.read_some 可能只读到一部分；多个 async_write 同时使用同一 socket 还可能让输出交错。
-
-## 先把几个词说清楚
-
-- **acceptor**：服务端监听端口并接受连接的对象
-- **连接会话**：管理一条连接全部状态的对象
-- **部分读写**：一次系统调用只完成部分字节
-
-## 一个案例
-
-EchoSession 拥有 socket 和缓冲区。读到数据后排入单一写队列，写完再继续下一次写。
-
-```cpp
-acceptor.async_accept([&](auto error, tcp::socket socket) {
-    if (!error)
-        std::make_shared<Session>(std::move(socket))->start();
-    acceptNext();
-});
+```text
+服务端  socket → bind → listen → getsockname → accept → 收 ping → 发 pong
+客户端                             connect  ────────→ 发 ping → 收 pong
 ```
 
-## 常用 API 和作用
+先在 `checked(::connect...` 打断点。此时 `getsockname` 已取到实际地址。`connect` 向已经监听的端口建连，操作系统会暂存待接收连接，随后 `accept` 取到负责本次通信的新 socket。原来的监听 socket 负责接新连接。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `tcp::acceptor` | bind、listen 并 accept 连接 |
-| `async_accept` | 异步取得新 socket |
-| `async_read/async_write` | 按给定长度完成传输 |
-| `read_some/write_some` | 允许只处理部分字节 |
+## 为什么 ping 需要至少读三次
 
-## 怎么验证自己真的理解了
+[第 35 篇](35-网络基础.md)的编码把 4 字节头和 4 字节正文组成 8 字节。`receiveOne` 每次只准备 `char chunk[3]`。即使前两次都读满，也得再读至少一次。每次 `recv` 返回的实际数量都交给同一个 `FrameParser`，拿到完整消息才返回。
 
-启动服务端和多个客户端，发送空消息、小消息和大消息。确认每个响应完整且连接断开后对象释放。
+`sendMessage` 也用循环，因为 `send` 有可能只接收了部分字节。`Socket` 的析构函数调用 `close`，包括中途抛出异常的情况。
 
-## 常见坑
+## 改一个数字验证
 
-- 异步 Session 常需要 shared_from_this 保活，但不能形成永久循环。
-- 不要在事件循环线程做长时间 CPU 或磁盘工作。
-- SIGPIPE、连接重置等平台差异要由库和错误码处理。
+把 `chunk[3]` 改成 `chunk[1]`，在 `parser.push` 处打断点。第一个方向要送入八次，最终仍得到 ping。把客户端发送内容换成 `"help"`，客户端应收到 `unknown`。
 
-## 马上动手
-
-为 Session 画状态：reading、writing、closing，并标出每个回调允许的转换。
-
-## 学完标准
-
-能实现持续 accept 的服务端，并正确处理部分读写和连接对象生命期。
+这个小程序用 POSIX 接口，Windows 默认不生成该目标。每个方向只发一个很短的包，收到第一条就返回。持续服务需要把解析器保存在连接里，处理同批所有消息，还需要超时、断线处理和输出队列。

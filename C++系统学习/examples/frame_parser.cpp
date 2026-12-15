@@ -1,45 +1,21 @@
-#include <cstdint>
+#include "frame.h"
 #include <iostream>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
-class FrameParser {
-public:
-    void push(std::string bytes) {
-        buffer_ += bytes;
-    }
-
-    std::vector<std::string> takeFrames() {
-        std::vector<std::string> frames;
-        while (buffer_.size() >= 4) {
-            const std::uint32_t size = readSize();
-            if (size > 1024) throw std::runtime_error{"frame too large"};
-            if (buffer_.size() < 4 + size) break;
-            frames.push_back(buffer_.substr(4, size));
-            buffer_.erase(0, 4 + size);
-        }
-        return frames;
-    }
-
-private:
-    std::uint32_t readSize() const {
-        std::uint32_t value{};
-        for (int index = 0; index < 4; ++index) {
-            value = (value << 8) |
-                static_cast<unsigned char>(buffer_[index]);
-        }
-        return value;
-    }
-
-    std::string buffer_;
-};
 
 int main() {
+    const auto bytes = encodeFrame("hello") + encodeFrame("bye");
     FrameParser parser;
-    parser.push(std::string{"\0\0", 2});
-    parser.push(std::string{"\0\5hello\0\0\0\3bye", 14});
-    for (const auto& frame : parser.takeFrames()) {
-        std::cout << frame << '\n';
+    const std::string_view stream = bytes;
+    for (auto part : {stream.substr(0, 2), stream.substr(2, 4), stream.substr(6)}) {
+        const auto frames = parser.push(part);
+        std::cout << "+" << part.size() << " bytes -> " << frames.size() << " frames\n";
+        for (const auto& body : frames) std::cout << body << '\n';
     }
+    if (parser.incomplete()) return 1;
+    try {
+        parser.push(encodeSize(maxBody + 1));
+    } catch (const std::length_error& error) {
+        std::cout << error.what() << '\n';
+        return 0; // 协议错误，结束这条连接，丢弃解析器
+    }
+    return 1;
 }

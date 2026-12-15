@@ -2,58 +2,27 @@
 
 [返回学习地图](../README.md) · [上一篇](31-条件变量与任务队列.md) · [下一篇](33-atomic与内存模型.md)
 
-## 先说这篇讲什么
+**两个目录分开统计，主线程怎样拿到结果，子任务出错又由谁处理？** 用 `future` 保存一次异步工作的结果。调用 `get()` 时，结果就绪会返回值，任务抛出的异常也会在这里出现。
 
-这篇讲在线程之间传递返回值或异常，并区分启动任务、等待结果和超时观察。
+## 先看两批输入
 
-## 它有什么用
-
-普通 thread 没有直接返回值通道。future 让调用者稍后取得一个结果，任务异常也能在 get 时重新抛出。
-
-## 要解决的问题
-
-wait_for 超时只表示结果此刻未就绪，不会自动取消任务；get 取走结果后不能再次调用。
-
-## 先把几个词说清楚
-
-- **future**：稍后取得一次结果的接收端
-- **promise**：由生产者设置值或异常的发送端
-- **共享状态**：连接发送端和接收端的中间对象
-
-## 一个案例
-
-异步计算报表，main 同时处理界面；等待 100ms 未完成就显示“仍在计算”，最终仍调用 get。
+运行 **file_index**，打开 [32_index.cpp](../examples/32_index.cpp)。为了专注并发，演示直接给出文件名，没有扫描本机磁盘。第一批有 `a.cpp`、`a.h`，第二批有 `b.cpp`、`readme.md`。
 
 ```cpp
-auto result = std::async(std::launch::async, compute);
-if (result.wait_for(100ms) == std::future_status::timeout)
-    std::cout << "still working\n";
-std::cout << result.get() << '\n';
+auto a = scan({"a.cpp", "a.h"});
+auto b = scan({"b.cpp", "readme.md"});
+Counts total = a.get();
+for (const auto& [ext, count] : b.get()) total[ext] += count;
 ```
 
-## 常用 API 和作用
+`scan` 用 `std::async(std::launch::async, ...)` 启动工作，每批建立自己的表。先启动两批，再取结果，主线程负责合并。输出 `processed: 4` 和 `.cpp: 2`。这和 Java 的 `Future.get()` 都可能等待结果，C++ 的普通 `future` 通常只能取一次。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `std::async` | 启动或延迟执行一次性任务 |
-| `future::get` | 等待并取得结果或异常 |
-| `wait_for` | 等待一段时间，只观察是否就绪 |
-| `packaged_task` | 把可调用对象包装成带 future 的任务 |
+## 失败结果走哪条路
 
-## 怎么验证自己真的理解了
+第三次传入空路径。`countFiles` 抛出 `invalid_argument`，在 `invalid.get()` 外面捕获，输出 `failed: empty path`。如果把断点放在 `throw` 和 `catch`，会看到两处运行在不同线程。
 
-测试正常返回和任务抛异常。get 后检查 valid 为 false，不要再次 get。
+`std::promise<T>` 可在回调里手动用 `set_value` 或 `set_exception` 交付结果，`get_future()` 留给接收方。`packaged_task` 则把一个可调用对象和结果绑在一起。只想检查现在好了没有，可以调用 `wait_for`，等待超时不会自动取消任务。
 
-## 常见坑
+## 自己增加一条输入
 
-- 省略 async 启动策略时任务可能延迟到 get 执行。
-- 丢弃临时 future 可能让代码意外同步。
-- 多个观察者使用 shared_future，不要多次 get 普通 future。
-
-## 马上动手
-
-用 promise 在线程中返回一个值和一个异常，main 分别处理。
-
-## 学完标准
-
-能用 future 接收值和异常，并解释超时等待为何不等于取消。
+在第二批加入 `"c.cpp"`，总数应为 5，cpp 数应为 3，最后的错误提示保持不变。下一篇看两个任务为什么能共用一个进度数字。

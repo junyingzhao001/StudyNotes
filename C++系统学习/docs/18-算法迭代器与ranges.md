@@ -2,57 +2,23 @@
 
 [返回学习地图](../README.md) · [上一篇](17-关联容器与适配器.md) · [下一篇](19-错误模型.md)
 
-## 先说这篇讲什么
+**首页要显示下一条待办和未完成总数。** 可以把“什么算待办”写一次，查找和统计都用这条规则，避免两处统计口径不同。
 
-这篇用一个“过滤、排序、查找”流程讲标准算法。读代码时先看算法名，再看 Lambda 条件。
+## 顺序决定“下一条”是哪条
 
-## 它有什么用
-
-标准算法能直接表达意图，减少手写循环的下标和边界错误。迭代器则把算法与具体容器连接起来。
-
-## 要解决的问题
-
-remove_if 并不会真正缩短 vector，它只把保留元素移到前面并返回新的逻辑末尾，还需要 erase。
-
-## 先把几个词说清楚
-
-- **迭代器**：表示容器中一个位置的对象
-- **谓词**：返回 true/false 的判断函数
-- **范围**：一段可遍历的元素序列
-
-## 一个案例
-
-删除低于 60 的成绩，按降序排列，再找到第一个至少 90 的成绩。一个场景串起三个算法。
+运行 **todo**，在 [18_todo.cpp](../examples/18_todo.cpp) 里看初始列表。3 号 Ship 未完成，1 号 Build 已完成，2 号 Test 未完成。按编号从小到大处理，首页应显示 `next: Test` 和 `pending: 2`。
 
 ```cpp
-scores.erase(std::remove_if(scores.begin(), scores.end(),
-    [](int x) { return x < 60; }), scores.end());
-std::ranges::sort(scores, std::greater{});
+std::ranges::sort(tasks, {}, &Task::id);
+auto pending = [](const Task& task) { return !task.done; };
+auto first = std::ranges::find_if(tasks, pending);
 ```
 
-## 常用 API 和作用
+- `sort` 原地排序。`{}` 选默认升序，`&Task::id` 告诉它拿每项的编号作比较。想保留原顺序时先复制一份。
+- `pending` 是一个返回布尔值的小函数，类似 Java 的 `Predicate<Task>`。
+- `find_if` 像 `stream().filter(...).findFirst()`。C++ 返回指向元素位置的迭代器。它等于 `tasks.end()` 时代表没找到，不能再写 `first->title`。
+- `count_if(tasks, pending)` 统计满足同一条件的项数。`ranges` 版本能直接接收容器，传统算法常要传 `begin()` 和 `end()`。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `sort` | 排序一个范围 |
-| `find_if` | 找到第一个满足条件的元素 |
-| `remove_if + erase` | 删除满足条件的 vector 元素 |
-| `ranges::views` | 延迟组合过滤和转换视图 |
+## 验证两个边界
 
-## 怎么验证自己真的理解了
-
-输入 `{50, 90, 70}`，结果应为 `{90, 70}`。把 erase 去掉，观察 size 为什么没变。
-
-## 常见坑
-
-- 容器修改后，旧迭代器可能失效。
-- 排序要求比较关系一致，不能写会自相矛盾的比较器。
-- view 常是借用，源范围销毁后不能继续使用。
-
-## 马上动手
-
-用 find_if 找到第一个偶数，再用 transform 生成每个数的平方。
-
-## 学完标准
-
-能用标准算法完成过滤、排序和查找，并解释迭代器的有效期。
+暂时注释排序语句，下一条变成 Ship，数量仍为 2。恢复排序，把所有任务改成已完成。应只输出 `pending: 0`。如果你还希望看到 `next: none`，给现有 `if` 增加一个 `else` 分支。

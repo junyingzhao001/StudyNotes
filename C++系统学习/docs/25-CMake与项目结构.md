@@ -2,59 +2,36 @@
 
 [返回学习地图](../README.md) · [上一篇](24-C接口ABI与回调.md) · [下一篇](26-测试与可测试设计.md)
 
-## 先说这篇讲什么
+**任务程序和测试都要调用同一份业务代码，为什么不会出现两个 main 冲突？** CMake 会按目标分别生成程序。每个程序有自己的入口，公共部分放进一个库。
 
-这篇讲如何把源码组织成库、程序和测试目标，让编译关系写进项目而不是记在脑中。
+## 先看这张依赖图
 
-## 它有什么用
+打开[课程工程](../CMakeLists.txt)，找到 `add_subdirectory(projects/01-task-cli)`，再打开[项目一的清单](../projects/01-task-cli/CMakeLists.txt)。CLion 仍然打开课程根目录。
 
-手写编译命令会随文件增多变得不可维护。CMake target 能携带源文件、头文件路径、编译标准和依赖关系。
+```text
+task_cli   (src/main.cpp)            ─┐
+task_tests (tests/task_tests.cpp)    ─┼→ task_core (业务、命令、文件)
+file_tasks (examples/file_tasks.cpp)  ─┘
+```
 
-## 要解决的问题
-
-全局 include_directories 和 flags 会影响无关目标，依赖来源难追踪。现代 CMake 尽量把配置挂到具体 target。
-
-## 先把几个词说清楚
-
-- **target**：一次构建产生的库或程序
-- **PUBLIC/PRIVATE**：依赖是否要继续传给使用者
-- **out-of-source build**：构建产物放在源码目录之外
-
-## 一个案例
-
-task_core 是业务库，task_cli 链接它，task_test 也链接它。三者共用接口，但 main 和测试代码互不混合。
-
-```cpp
-add_library(task_core task_store.cpp)
+```cmake
+add_library(task_core STATIC src/task_store.cpp src/command.cpp src/task_file.cpp)
 target_include_directories(task_core PUBLIC include)
-target_compile_features(task_core PUBLIC cxx_std_20)
-add_executable(task_cli main.cpp)
+add_executable(task_cli src/main.cpp)
 target_link_libraries(task_cli PRIVATE task_core)
 ```
 
-## 常用 API 和作用
+`STATIC` 把公共实现编成静态库。`PUBLIC include` 让库本身及使用它的程序都能找到 `task_store.h`。`PRIVATE task_core` 说明这个程序需要链接该库，无须再向它的使用者传播这个依赖。单独的头文件只提供声明，不能替代链接实现。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `add_library/add_executable` | 创建库或程序目标 |
-| `target_link_libraries` | 声明目标依赖 |
-| `target_include_directories` | 声明头文件搜索路径 |
-| `target_compile_features` | 声明需要的 C++ 标准能力 |
+## 在 CLion 新建自己的 Demo
 
-## 怎么验证自己真的理解了
+1. 在 `examples` 下新建 `my_tasks.cpp`。如果 CLion 询问是否加入已有程序，先取消自动加入，避免给旧目标添加第二个 main。
+2. 写上 `#include "task_store.h"`，下一行写 `int main() { TaskStore s; return s.add("first") == 1 ? 0 : 1; }`。
+3. 在**课程根目录**清单末尾加下面两行，重载 CMake，选 **my_tasks** 运行。
 
-在空 build 目录执行 configure 和 build，再删除 build 重建。确认没有依赖旧产物。
+```cmake
+add_executable(my_tasks examples/my_tasks.cpp)
+target_link_libraries(my_tasks PRIVATE task_core)
+```
 
-## 常见坑
-
-- 不要用 glob 自动吞入所有源码；新文件是否进入目标应清楚可见。
-- PUBLIC 会传播依赖，不是“更强的 PRIVATE”。
-- CMake 版本、编译器和生成器是三个不同概念。
-
-## 马上动手
-
-把本地任务程序拆成 core 库、cli 和 test 三个 target。
-
-## 学完标准
-
-能从 CMakeLists 找到一个程序由哪些源码和库组成，并能干净重建。
+没有任何输出也正常。第一条任务编号是 1，退出码就是 0。把预期改成 2，退出码应变成 1。要让 CTest 也执行它，在这两行后面再加 `add_test(NAME my_tasks COMMAND my_tasks)`。

@@ -2,61 +2,26 @@
 
 [返回学习地图](../README.md) · [上一篇](04-函数重载引用与Lambda.md) · [下一篇](06-宏与条件编译.md)
 
-## 先说这篇讲什么
+**两个页面都要把成绩限制在 0～100，规则改了只想改一个地方。** 把“怎么调用”放进头文件，具体计算放进 cpp，两个页面就能共用同一份实现。
 
-这篇讲名字在哪里可见，以及公开接口和实现为什么要分开放。读完能正确拆分多文件。
+## 打开三个文件，沿着调用走一圈
 
-## 它有什么用
+运行 **score**，在 [main.cpp](../examples/score/main.cpp) 的 `grades::normalize(120)` 处打断点，点 **Step Into** 进入函数。最后会输出 `score: 100`。
 
-真实项目不会把所有代码放进一个 cpp。清楚头文件和实现文件的职责，才能定位重复定义、名字冲突和链接不到实现。
-
-## 要解决的问题
-
-把所有函数实现写进公共头文件，多个 cpp 包含后可能产生重复定义；把声明藏在 cpp，其他文件又无法调用。
-
-## 先把几个词说清楚
-
-- **作用域**：一个名字能被使用的代码范围
-- **声明**：告诉编译器名字和类型
-- **定义**：真正提供对象或函数实现
-
-## 一个案例
-
-score.h 只公开 normalizeScore 的声明；score.cpp 放算法和私有辅助函数；main.cpp 只依赖头文件。头文件像菜单，cpp 像厨房。
-
-```cpp
-// score.h
-#pragma once
-namespace score { int normalize(int value); }
-
-// score.cpp
-#include "score.h"
-int score::normalize(int value) { return value < 0 ? 0 : value; }
-```
-
-## 常用 API 和作用
-
-| API / 规则 | 用来做什么 |
+| 文件 | 它负责回答的问题 |
 | --- | --- |
-| `namespace` | 组织公开名字，减少冲突 |
-| `匿名 namespace` | 让辅助名字只在当前 cpp 可见 |
-| `include guard` | 防止头文件在同一编译单元重复展开 |
-| `#pragma once` | 主流编译器支持的头文件保护写法 |
+| [score.h](../examples/score/score.h) | 叫什么，收什么，返回什么？`int normalize(int score);` 末尾只有分号，这叫声明 |
+| [score.cpp](../examples/score/score.cpp) | 超过 100 怎么办？带函数体的版本叫定义。它也包含自己的头文件，让编译器能检查两者 |
+| [main.cpp](../examples/score/main.cpp) | 谁来用？引入声明，调用函数，打印返回值 |
 
-## 怎么验证自己真的理解了
+Java 的 `package` 可以帮你理解 `namespace grades` 的一部分作用。另一个模块也能定义 `audio::normalize`，写上 `grades::` 就能选中成绩模块。C++ 的命名空间可以跨多个文件，也不要求和文件夹同名。
 
-分别编译 main.cpp 和 score.cpp。然后漏掉 score.cpp，确认错误发生在链接阶段。
+## 花括号管得到哪儿
 
-## 常见坑
+在 [score.cpp](../examples/score/score.cpp) 中，`result` 是函数里的局部变量。它从声明处开始可见，出了函数体就不能通过这个名字访问。`main` 得到的是返回的整数值。**名字能在哪儿写叫作用域，对象从什么时候存在到什么时候叫生命周期。** 两者有时会不同，见[第 07 篇](07-指针引用与生命周期.md)。
 
-- 头文件中不要写 `using namespace std;`，它会影响所有包含者。
-- 不要 `#include "score.cpp"` 来绕过构建配置。
-- 作用域是名字是否可见；生命周期是对象是否还活着，两者不是一回事。
+头文件外面的 `#ifndef / #define / #endif` 防止同一个 cpp 多次展开相同内容。它管不到另一个 cpp。把普通的非 inline 函数定义放进被多个 cpp 引用的头文件，可能导致重复定义。模板通常需要让调用处看到定义，会放在头文件里。
 
-## 马上动手
+## 自己加一条规则
 
-把一个已有单文件程序拆成 `.h + .cpp + main.cpp`，辅助函数放匿名 namespace。
-
-## 学完标准
-
-能解释头文件、cpp、声明、定义、include 和链接分别做什么。
+在 `score.h` 的 `grades` 里声明 `bool passed(int score);`，在 `score.cpp` 同一个命名空间里实现 `return normalize(score) >= 60;`。在 `main` 打印 `grades::passed(59)` 和 `grades::passed(60)`，默认分别得到 0 和 1。只写声明就调用，会遇到[第 01 篇](01-源码如何变成程序.md)的链接错误。

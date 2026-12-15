@@ -2,59 +2,32 @@
 
 [返回学习地图](../README.md) · [上一篇](35-网络基础.md) · [下一篇](37-TCP客户端与服务端.md)
 
-## 先说这篇讲什么
+**一个连接在等数据，另一个连接还能不能先处理？** 异步程序可以先登记“数据到达时做什么”，让线程去处理其他已经就绪的工作。Asio 负责把就绪的事件交给处理函数。
 
-这篇讲 Asio 的 io_context、socket、resolver 和异步回调怎样合作。Asio 是第三方跨平台网络库。
+本篇是扩展阅读，使用第三方库 standalone Asio。课程默认工程没有引入它。想直接看收发过程，可以先运行[同步的 tcp_local](37-TCP客户端与服务端.md)，再回来对照。
 
-## 它有什么用
+## 先用定时器看执行顺序
 
-标准 C++20 没有通用 socket API。Asio 把 Windows、Linux 和 macOS 的网络事件封装成较一致的接口。
-
-## 要解决的问题
-
-发起 async 操作不代表回调立刻执行；必须有线程运行 io_context，相关对象也要活到回调结束。
-
-## 先把几个词说清楚
-
-- **io_context**：事件循环，分派已经完成的异步操作
-- **handler**：操作完成后由 Asio 调用的函数
-- **buffer**：描述一段已有内存，不拥有数据
-
-## 一个案例
-
-先用同步代码看清对象关系：resolver 产生地址列表，socket 连接其中一个地址。改成 `async_resolve`、`async_connect` 后，步骤不变，但完成结果进入回调，而且 main 必须调用 `io.run()` 才会分派回调。
+假定已包含 `<asio.hpp>`、`<chrono>` 和 `<iostream>`。以下片段放在 `main` 内，定时器代替网络等待，便于只观察一次回调。
 
 ```cpp
 asio::io_context io;
-tcp::resolver resolver{io};
-auto endpoints = resolver.resolve("example.com", "80");
-tcp::socket socket{io};
-asio::connect(socket, endpoints);
+asio::steady_timer timer{io, std::chrono::milliseconds{10}};
+timer.async_wait([](const asio::error_code& error) {
+    if (!error) std::cout << "expired\n";
+});
+std::cout << "registered\n";
+io.run();
 ```
 
-## 常用 API 和作用
+`async_wait` 登记完成时要调用的函数，这个函数叫回调。当前示例只有一个线程，先打印 `registered`。`io.run()` 让当前线程进入事件循环，等到定时器完成就调用回调，成功时打印 `expired`。没有其他工作后 `run` 返回。
 
-| API / 规则 | 用来做什么 |
-| --- | --- |
-| `asio::io_context` | 保存并运行异步事件 |
-| `tcp::resolver` | 把主机名和服务解析为 endpoint |
-| `tcp::socket` | TCP 连接端点 |
-| `async_*` | 发起操作并立即返回，完成后调用 handler |
+## 换成网络操作，谁需要活到最后
 
-## 怎么验证自己真的理解了
+解析主机名可以用 `tcp::resolver`，连接用 `tcp::socket`，`tcp` 代表 `asio::ip::tcp`。异步读写会引用指定的内存。`asio::buffer` 描述地址和长度，通常不复制实际内容。把局部字符串的地址交给异步写入后立刻离开函数，回调执行前原字符串可能已经销毁。
 
-先运行上面的同步 resolve/connect 确认环境。再改成 async 版本：回调里检查 error_code，main 调用 `io.run()`；故意省略 run 时，确认回调不会执行。
+连接对象可以把缓冲区放在成员里，并确保未完成操作期间连接对象仍然有效。回调要检查错误和实际读写量。多个线程同时运行事件循环时，还要保证同一个连接的状态更新不会互相冲突。
 
-## 常见坑
+## 验证理解
 
-- asio::buffer 不复制数据，异步操作期间底层内存必须有效。
-- 回调里要检查 error_code，不要只看 bytes。
-- 一个 io_context 可以由多个线程运行，但共享对象仍需同步规则。
-
-## 马上动手
-
-画出 resolve、connect、io.run 和回调的先后关系，并标出每个对象的生命周期。
-
-## 学完标准
-
-能解释 io_context 为什么必须运行，以及异步操作期间 socket、handler 和 buffer 谁要存活。
+若删掉唯一的 `io.run()`，这个例子还能打印哪一行？只有 `registered`。即使过去了 10 毫秒，也没有线程在这个 io_context 上分派完成事件。
