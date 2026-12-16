@@ -477,17 +477,24 @@ Java编译产物必须在异常路径执行`monitor-exit`再传播。解释器�
 
 ## 72. 第一段真实Java源码：Throwable先保存native backtrace
 
+源码位置：`libcore/ojluni/src/main/java/java/lang/Throwable.java:794-810`。这里的 `backtrace` 是 ART 保存的内部快照，并非已经生成好的 `StackTraceElement[]`。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Throwable.java
 public synchronized Throwable fillInStackTrace() {
     if (stackTrace != null ||
         backtrace != null /* Out of protocol state */ ) {
+        // Android-changed: Use Android-specific nativeFillInStackTrace
+        // fillInStackTrace(0);
         backtrace = nativeFillInStackTrace();
+        // Android-changed: Use libcore.util.EmptyArray for the empty stack trace
+        // stackTrace = UNASSIGNED_STACK;
         stackTrace = libcore.util.EmptyArray.STACK_TRACE_ELEMENT;
     }
     return this;
 }
 
+// Android-changed: Use Android-specific nativeFillInStackTrace
+// private native Throwable fillInStackTrace(int dummy);
 @FastNative
 private static native Object nativeFillInStackTrace();
 ```
@@ -514,21 +521,34 @@ visitor初始处于skipping状态；ART runtime frame直接跳过，普通frame�
 
 ## 76. 第二段真实Java源码：StackTraceElement延迟物化
 
+源码位置：`libcore/ojluni/src/main/java/java/lang/Throwable.java:836-864`。先看公开方法返回值上的 `clone()`，再看私有方法何时把 `backtrace` 转为 Java 数组。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Throwable.java
 public StackTraceElement[] getStackTrace() {
     return getOurStackTrace().clone();
 }
 
 private synchronized StackTraceElement[] getOurStackTrace() {
+    // Initialize stack trace field with information from
+    // backtrace if this is the first call to this method
+    // Android-changed: Use libcore.util.EmptyArray for the empty stack trace
+    // if (stackTrace == UNASSIGNED_STACK ||
     if (stackTrace == libcore.util.EmptyArray.STACK_TRACE_ELEMENT ||
         (stackTrace == null && backtrace != null) /* Out of protocol state */) {
+        // BEGIN Android-changed: Use Android-specific nativeGetStackTrace
+        // int depth = getStackTraceDepth();
+        // stackTrace = new StackTraceElement[depth];
+        // for (int i=0; i < depth; i++)
+        //     stackTrace[i] = getStackTraceElement(i);
         stackTrace = nativeGetStackTrace(backtrace);
         backtrace = null;
         if (stackTrace == null) {
             return libcore.util.EmptyArray.STACK_TRACE_ELEMENT;
         }
+        // END Android-changed: Use Android-specific nativeGetStackTrace
     } else if (stackTrace == null) {
+        // Android-changed: Use libcore.util.EmptyArray for the empty stack trace
+        // return UNASSIGNED_STACK;
         return libcore.util.EmptyArray.STACK_TRACE_ELEMENT;
     }
     return stackTrace;
@@ -563,9 +583,11 @@ Throwable的四参数构造器可使stack trace不可写，内部用null状态�
 
 ## 81. 第三段真实Java源码：读取另一线程栈的公开入口
 
+源码位置：`libcore/ojluni/src/main/java/java/lang/Thread.java:1734-1738`。此处的 `VMStack.getThreadStackTrace(this)` 与上面 `Throwable` 的缓存读取是两条不同路径。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Thread.java
 public StackTraceElement[] getStackTrace() {
+    // Android-changed: Use native VMStack to get stack trace.
     StackTraceElement ste[] = VMStack.getThreadStackTrace(this);
     return ste != null ? ste : EmptyArray.STACK_TRACE_ELEMENT;
 }

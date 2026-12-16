@@ -68,20 +68,28 @@ Listener 只是同一进程内的同步回调。它没有回滚、去重或“�
 
 ## 14. Launcher.addFolder的关键源码
 
+以下是`packages/apps/Launcher3/src/com/android/launcher3/Launcher.java`中`addFolder()`的连续原文：
+
 ```java
-public FolderIcon addFolder(CellLayout layout, int container, int screenId,
-        int cellX, int cellY) {
-    FolderInfo folderInfo = new FolderInfo();
-    getModelWriter().addItemToDatabase(
-            folderInfo, container, screenId, cellX, cellY);
-    FolderIcon icon = FolderIcon.inflateFolderAndIcon(
-            R.layout.folder_icon, this, layout, folderInfo);
-    mWorkspace.addInScreen(icon, folderInfo);
-    return icon;
-}
+    public FolderIcon addFolder(CellLayout layout, int container, final int screenId, int cellX,
+            int cellY) {
+        final FolderInfo folderInfo = new FolderInfo();
+
+        // Update the model
+        getModelWriter().addItemToDatabase(folderInfo, container, screenId, cellX, cellY);
+
+        // Create the view
+        FolderIcon newFolder = FolderIcon.inflateFolderAndIcon(R.layout.folder_icon, this, layout,
+                folderInfo);
+        mWorkspace.addInScreen(newFolder, folderInfo);
+        // Force measure the new folder icon
+        CellLayout parent = mWorkspace.getParentCellLayoutForView(newFolder);
+        parent.getShortcutsAndWidgets().measureChild(newFolder);
+        return newFolder;
+    }
 ```
 
-顺序是先申请 id 并投递数据库插入，再构造 Folder/FolderIcon，再把关闭态 View 放回 Workspace；“先调用写库方法”不等于此刻 SQLite 已插入完成。
+顺序是先申请id并投递数据库插入，再构造FolderIcon、放回Workspace并强制测量其子View；“先调用写库方法”不等于此刻SQLite已插入完成。之前的简写漏了最后的测量步骤，不应当作逐字源码。
 
 ## 15. 新item id是同步取得的
 
@@ -212,13 +220,18 @@ FolderPagedView 从第0页开始，页内先 y 后 x 遍历。这与 LTR 的 ran
 
 ## 43. 批量规范化的关键源码
 
+以下连续摘自`packages/apps/Launcher3/src/com/android/launcher3/folder/Folder.java`的`updateItemLocationsInDatabaseBatch()`；先收集变化项，再批量提交：
+
 ```java
-for (int i = 0; i < mInfo.contents.size(); i++) {
-    WorkspaceItemInfo item = mInfo.contents.get(i);
-    if (verifier.updateRankAndPos(item, i)) {
-        items.add(item);
+ArrayList<ItemInfo> items = new ArrayList<>();
+int total = mInfo.contents.size();
+for (int i = 0; i < total; i++) {
+    WorkspaceItemInfo itemInfo = mInfo.contents.get(i);
+    if (verifier.updateRankAndPos(itemInfo, i)) {
+        items.add(itemInfo);
     }
 }
+
 if (!items.isEmpty()) {
     mLauncher.getModelWriter().moveItemsInDatabase(items, mInfo.id, 0);
 }
@@ -336,6 +349,8 @@ r48 把 `mInfo.contents` 直接交给 MODEL_EXECUTOR 的名称提供者，主线
 
 ## 71. 开启动画的关键源码
 
+下段按`packages/apps/Launcher3/src/com/android/launcher3/folder/Folder.java:572-676`的`Folder.animateOpen()`提炼成**流程示意**，不是连续逐字源码：它省略了已有父View时避免重复`addView`的检查、分页/删除状态收口、旧动画取消以及动画结束时的辅助功能和焦点处理。这里的`startAnimation(anim)`确实调用同类里的真实方法，下一节再看它怎样设置动画状态。
+
 ```java
 mContent.bindItems(items);
 centerAboutIcon();
@@ -357,11 +372,43 @@ anim.addListener(new AnimatorListenerAdapter() {
 startAnimation(anim);
 ```
 
-真正的“打开完成”至少要区分 mIsOpen 已为 true、Folder 已挂 DragLayer、动画 start、mState 变 OPEN 和下一帧像素已经显示。
+真正的“打开完成”至少要区分 mIsOpen 已为 true、Folder 已挂 DragLayer、动画 start、mState 变 OPEN 和下一帧像素已经显示。若Folder已有父View，源码不会无条件再`dragLayer.addView(this)`；示意中的直接调用不代表实际可重复添加。
 
 ## 72. Folder状态有四个值
 
 `STATE_NONE` 是未初始化语义，`STATE_SMALL` 是关闭态，`STATE_ANIMATING` 表示开合动画中，`STATE_OPEN` 表示打开动画结束。`isDropEnabled` 明确在 ANIMATING 时返回 false。
+
+源码位置：`packages/apps/Launcher3/src/com/android/launcher3/folder/Folder.java:490-516`。`animateOpen()`自己的listener在结束时把状态置为`STATE_OPEN`；这里的通用`startAnimation()`另加一个listener，在启动时置`STATE_ANIMATING`、保存当前动画，并在结束时清引用。两个listener的职责不同；`a.start()`才是启动请求。
+
+```java
+private void startAnimation(final AnimatorSet a) {
+    final Workspace workspace = mLauncher.getWorkspace();
+    final CellLayout currentCellLayout =
+            (CellLayout) workspace.getChildAt(workspace.getCurrentPage());
+    final boolean useHardware = shouldUseHardwareLayerForAnimation(currentCellLayout);
+    final boolean wasHardwareAccelerated = currentCellLayout.isHardwareLayerEnabled();
+
+    a.addListener(new AnimatorListenerAdapter() {
+        @Override
+        public void onAnimationStart(Animator animation) {
+            if (useHardware) {
+                currentCellLayout.enableHardwareLayer(true);
+            }
+            mState = STATE_ANIMATING;
+            mCurrentAnimator = a;
+        }
+
+        @Override
+        public void onAnimationEnd(Animator animation) {
+            if (useHardware) {
+                currentCellLayout.enableHardwareLayer(wasHardwareAccelerated);
+            }
+            mCurrentAnimator = null;
+        }
+    });
+    a.start();
+}
+```
 
 ## 73. mIsOpen与mState不是同一时间更新
 
@@ -491,6 +538,8 @@ Folder.onDrop 的 external 分支先调用 ModelWriter 更新 ItemInfo，再用 
 
 ## 101. Folder退化为一个Shortcut的关键源码
 
+下段是`packages/apps/Launcher3/src/com/android/launcher3/folder/Folder.java:1149-1198`中`replaceFolderWithFinalItem()`的`onCompleteRunnable`**时序提纲**，并非逐字源码。真实实现先判断`itemCount <= 1`，移除FolderIcon时还注销DropTarget，新Shortcut加入后会请求焦点并通知`folderConvertedToItem()`；回调可晚于方法返回。
+
 ```java
 if (itemCount == 1) {
     finalItem = mInfo.contents.remove(0);
@@ -505,7 +554,7 @@ if (newIcon != null) {
 }
 ```
 
-先把最后一项移动到 Folder 原来的 Workspace/Hotseat 格，再删除 Folder 行，最后放入新 Shortcut View；空 Folder 则跳过 finalItem，直接删除。
+回调执行时先把最后一项的数据库位置改为Folder原来的Workspace/Hotseat格，再安排删除Folder行，最后放入新Shortcut View；空Folder则跳过finalItem，直接删除。它是按队列收敛的过程，不是函数调用返回时就保证数据库和像素都完成。
 
 ## 102. 解体动画期间mDestroyed已为true
 

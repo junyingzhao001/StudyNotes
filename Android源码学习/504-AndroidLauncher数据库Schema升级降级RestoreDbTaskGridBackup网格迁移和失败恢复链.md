@@ -44,6 +44,14 @@ flowchart TD
 
 Android 11这份Launcher3源码中`LauncherProvider.SCHEMA_VERSION=28`。它最终传给`SQLiteOpenHelper`，与Android API 30、Launcher APK versionCode、备份格式版本都不是一回事。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/LauncherProvider.java`）：
+
+```java
+public static final int SCHEMA_VERSION = 28;
+```
+
+这里只定义数据库schema号；要判断升级动作，还得继续读`DatabaseHelper.onUpgrade()`，不能从常量值倒推出每一步迁移都成功。
+
 ## 7. SQLite什么时候调用onUpgrade
 
 数据库文件的`user_version`小于构造Helper时给出的28，第一次真正打开可写数据库时，SQLiteOpenHelper调用`onUpgrade(db, oldVersion, 28)`。仅创建Provider对象不会自动完成升级。

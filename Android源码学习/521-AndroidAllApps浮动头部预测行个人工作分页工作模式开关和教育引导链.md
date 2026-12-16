@@ -351,19 +351,27 @@ setActiveMarker总更新文字selected；只有activePage与mLastActivePage不�
 
 checked=true表示工作模式当前开启，用户点击的目标是开启quiet mode，所以调用`requestQuietModeEnabled(true)`；checked=false表示当前暂停，点击则请求quiet=false。源码用当前工作enabled状态恰好作为目标quiet状态。
 
+以下摘自 `WorkModeSwitch.java` 的连续方法。`toggle()` 在调用异步系统请求前还写入“已见工作模式提示”的偏好；`update()` 不只改 checked/enabled，也会同步更换图标。
+
 ```java
 @Override
 public void setChecked(boolean checked) { }
 
 @Override
 public void toggle() {
-    Utilities.getPrefs(getContext()).edit()
-            .putInt(KEY_WORK_TIP_COUNTER, -1).apply();
+    // don't show tip if user uses toggle
+    Utilities.getPrefs(getContext()).edit().putInt(KEY_WORK_TIP_COUNTER, -1).apply();
     trySetQuietModeEnabledToAllProfilesAsync(isChecked());
 }
 
+/**
+ * Sets the enabled or disabled state of the button
+ * @param isChecked
+ */
 public void update(boolean isChecked) {
     super.setChecked(isChecked);
+    setCompoundDrawablesRelativeWithIntrinsicBounds(
+            isChecked ? R.drawable.ic_corp : R.drawable.ic_corp_off, 0, 0, 0);
     setEnabled(true);
 }
 ```

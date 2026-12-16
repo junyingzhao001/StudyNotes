@@ -69,27 +69,44 @@ Lite只快速取package/split/version/coreApp、ABI开关、SDK、overlay和部�
 ## 14. 第一段关键源码：PackageParser2只做边界组装
 
 ```java
+@AnyThread
 public ParsedPackage parsePackage(File packageFile, int flags, boolean useCaches)
         throws PackageParserException {
     if (useCaches && mCacher != null) {
         ParsedPackage parsed = mCacher.getCachedResult(packageFile, flags);
-        if (parsed != null) return parsed;
+        if (parsed != null) {
+            return parsed;
+        }
     }
 
+    long parseTime = LOG_PARSE_TIMINGS ? SystemClock.uptimeMillis() : 0;
     ParseInput input = mSharedResult.get().reset();
-    ParseResult<ParsingPackage> result =
-            parsingUtils.parsePackage(input, packageFile, flags);
+    ParseResult<ParsingPackage> result = parsingUtils.parsePackage(input, packageFile, flags);
     if (result.isError()) {
-        throw new PackageParserException(result.getErrorCode(),
-                result.getErrorMessage(), result.getException());
+        throw new PackageParserException(result.getErrorCode(), result.getErrorMessage(),
+                result.getException());
     }
+
     ParsedPackage parsed = (ParsedPackage) result.getResult().hideAsParsed();
-    if (mCacher != null) mCacher.cacheResult(packageFile, flags, parsed);
+
+    long cacheTime = LOG_PARSE_TIMINGS ? SystemClock.uptimeMillis() : 0;
+    if (mCacher != null) {
+        mCacher.cacheResult(packageFile, flags, parsed);
+    }
+    if (LOG_PARSE_TIMINGS) {
+        parseTime = cacheTime - parseTime;
+        cacheTime = SystemClock.uptimeMillis() - cacheTime;
+        if (parseTime + cacheTime > LOG_PARSE_TIMINGS_THRESHOLD_MS) {
+            Slog.i(TAG, "Parse times for '" + packageFile + "': parse=" + parseTime
+                    + "ms, update_cache=" + cacheTime + " ms");
+        }
+    }
+
     return parsed;
 }
 ```
 
-这段可以用来定边界：内层用`ParseResult`传错，server边界才翻译成`PackageParserException`；返回类型从可变`ParsingPackage`窄化为PMS可后处理的`ParsedPackage`。
+这段可以用来定边界：内层用`ParseResult`传错，server边界才翻译成`PackageParserException`；返回类型从可变`ParsingPackage`窄化为PMS可后处理的`ParsedPackage`。命中缓存会提前返回；未命中时即使`useCaches=false`，只要`mCacher`存在，解析成功后仍会写缓存。计时日志只在开关和阈值满足时输出。
 
 ## 15. ApkLite先验package与split名
 
@@ -201,25 +218,36 @@ provider authorities用`StringTokenizer(authorities, ";")`逐个加入`queriesPr
 
 ## 42. 第二段关键源码：默认值是明确的兼容政策
 
+源码位于`ParsingPackageUtils.parseBaseAppBasicFlags()`。下面是同一setter链中两处不连续的原文摘录；省略了中间其他属性，末尾分号也不在这两处摘录中。第一处展示`true`和`false`两组默认值的交界：
+
 ```java
 pkg
-    .setAllowBackup(bool(true,
-            R.styleable.AndroidManifestApplication_allowBackup, sa))
-    .setHasCode(bool(true,
-            R.styleable.AndroidManifestApplication_hasCode, sa))
-    .setDebuggable(bool(false,
-            R.styleable.AndroidManifestApplication_debuggable, sa))
-    .setAllowAudioPlaybackCapture(bool(targetSdk >= Build.VERSION_CODES.Q,
-            R.styleable.AndroidManifestApplication_allowAudioPlaybackCapture, sa))
-    .setBaseHardwareAccelerated(bool(targetSdk >= Build.VERSION_CODES.ICE_CREAM_SANDWICH,
-            R.styleable.AndroidManifestApplication_hardwareAccelerated, sa))
-    .setRequestLegacyExternalStorage(bool(targetSdk < Build.VERSION_CODES.Q,
-            R.styleable.AndroidManifestApplication_requestLegacyExternalStorage, sa))
-    .setUsesCleartextTraffic(bool(targetSdk < Build.VERSION_CODES.P,
-            R.styleable.AndroidManifestApplication_usesCleartextTraffic, sa));
+        // Default true
+        .setAllowBackup(bool(true, R.styleable.AndroidManifestApplication_allowBackup, sa))
+        .setAllowClearUserData(bool(true, R.styleable.AndroidManifestApplication_allowClearUserData, sa))
+        .setAllowClearUserDataOnFailedRestore(bool(true, R.styleable.AndroidManifestApplication_allowClearUserDataOnFailedRestore, sa))
+        .setAllowNativeHeapPointerTagging(bool(true, R.styleable.AndroidManifestApplication_allowNativeHeapPointerTagging, sa))
+        .setEnabled(bool(true, R.styleable.AndroidManifestApplication_enabled, sa))
+        .setExtractNativeLibs(bool(true, R.styleable.AndroidManifestApplication_extractNativeLibs, sa))
+        .setHasCode(bool(true, R.styleable.AndroidManifestApplication_hasCode, sa))
+        // Default false
+        .setAllowTaskReparenting(bool(false, R.styleable.AndroidManifestApplication_allowTaskReparenting, sa))
+        .setCantSaveState(bool(false, R.styleable.AndroidManifestApplication_cantSaveState, sa))
+        .setCrossProfile(bool(false, R.styleable.AndroidManifestApplication_crossProfile, sa))
+        .setDebuggable(bool(false, R.styleable.AndroidManifestApplication_debuggable, sa))
 ```
 
-“Manifest没写”不等于Java默认false。parser会根据targetSdk和历史行为主动选值，然后把有效值写入包模型。
+第二处展示按targetSdk选默认值；这里的前导点说明它们仍属于上面的链，不是独立Java语句：
+
+```java
+// targetSdkVersion gated
+.setAllowAudioPlaybackCapture(bool(targetSdk >= Build.VERSION_CODES.Q, R.styleable.AndroidManifestApplication_allowAudioPlaybackCapture, sa))
+.setBaseHardwareAccelerated(bool(targetSdk >= Build.VERSION_CODES.ICE_CREAM_SANDWICH, R.styleable.AndroidManifestApplication_hardwareAccelerated, sa))
+.setRequestLegacyExternalStorage(bool(targetSdk < Build.VERSION_CODES.Q, R.styleable.AndroidManifestApplication_requestLegacyExternalStorage, sa))
+.setUsesCleartextTraffic(bool(targetSdk < Build.VERSION_CODES.P, R.styleable.AndroidManifestApplication_usesCleartextTraffic, sa))
+```
+
+“Manifest没写”不等于Java默认false。parser会根据targetSdk和历史行为主动选值，然后把有效值写入包模型。注意`targetSdk`在这个方法开头来自`pkg.getTargetSdkVersion()`，不是四个setter各自重新读取。
 
 ## 43. 局部变量是为了防止解析顺序偶合
 
@@ -485,35 +513,53 @@ parser只知当前包的authority是否缺失；PMS `mComponentResolver.assertPr
 
 ## 102. 第三段关键源码：新建与更新候选分流
 
+以下连续摘自 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java:11484-11524`。这是扫描阶段创建或复制候选 `PackageSetting` 的分支，不是最终把状态提交到全局包表的时点。
+
 ```java
 final boolean createNewPackage = (pkgSetting == null);
 if (createNewPackage) {
-    pkgSetting = Settings.createNewSetting(
-            parsedPackage.getPackageName(), originalPkgSetting,
-            disabledPkgSetting, realPkgName, sharedUserSetting,
-            destCodeFile, destResourceFile,
-            parsedPackage.getNativeLibraryRootDir(),
+    final boolean instantApp = (scanFlags & SCAN_AS_INSTANT_APP) != 0;
+    final boolean virtualPreload = (scanFlags & SCAN_AS_VIRTUAL_PRELOAD) != 0;
+
+    // Flags contain system values stored in the server variant of AndroidPackage,
+    // and so the server-side PackageInfoUtils is still called, even without a
+    // PackageSetting to pass in.
+    int pkgFlags = PackageInfoUtils.appInfoFlags(parsedPackage, null);
+    int pkgPrivateFlags = PackageInfoUtils.appInfoPrivateFlags(parsedPackage, null);
+
+    // REMOVE SharedUserSetting from method; update in a separate call
+    pkgSetting = Settings.createNewSetting(parsedPackage.getPackageName(),
+            originalPkgSetting, disabledPkgSetting, realPkgName, sharedUserSetting,
+            destCodeFile, destResourceFile, parsedPackage.getNativeLibraryRootDir(),
             AndroidPackageUtils.getRawPrimaryCpuAbi(parsedPackage),
             AndroidPackageUtils.getRawSecondaryCpuAbi(parsedPackage),
             parsedPackage.getVersionCode(), pkgFlags, pkgPrivateFlags, user,
-            true, instantApp, virtualPreload, UserManagerService.getInstance(),
-            usesStaticLibraries, parsedPackage.getUsesStaticLibrariesVersions(),
-            parsedPackage.getMimeGroups());
+            true /*allowInstall*/, instantApp, virtualPreload,
+            UserManagerService.getInstance(), usesStaticLibraries,
+            parsedPackage.getUsesStaticLibrariesVersions(), parsedPackage.getMimeGroups());
 } else {
+    // make a deep copy to avoid modifying any existing system state.
     pkgSetting = new PackageSetting(pkgSetting);
     pkgSetting.pkg = parsedPackage;
+
+    // REMOVE SharedUserSetting from method; update in a separate call.
+    //
+    // TODO(narayan): This update is bogus. nativeLibraryDir & primaryCpuAbi,
+    // secondaryCpuAbi are not known at this point so we always update them
+    // to null here, only to reset them at a later point.
     Settings.updatePackageSetting(pkgSetting, disabledPkgSetting, sharedUserSetting,
             destCodeFile, destResourceFile, parsedPackage.getNativeLibraryDir(),
             AndroidPackageUtils.getPrimaryCpuAbi(parsedPackage, pkgSetting),
             AndroidPackageUtils.getSecondaryCpuAbi(parsedPackage, pkgSetting),
             PackageInfoUtils.appInfoFlags(parsedPackage, pkgSetting),
             PackageInfoUtils.appInfoPrivateFlags(parsedPackage, pkgSetting),
-            UserManagerService.getInstance(), usesStaticLibraries,
-            parsedPackage.getUsesStaticLibrariesVersions(), parsedPackage.getMimeGroups());
+            UserManagerService.getInstance(),
+            usesStaticLibraries, parsedPackage.getUsesStaticLibrariesVersions(),
+            parsedPackage.getMimeGroups());
 }
 ```
 
-分流产生的是ScanResult候选；新appId还要乐观注册，签名还要reconcile，真正替换全局Settings要等commit。
+分流产生的是ScanResult候选；新appId还要乐观注册，签名还要reconcile，真正替换全局Settings要等commit。注意源码注释虽称旧Setting做“deep copy”，第105节还要去看其字段级拷贝，不能只凭注释推导完全隔离；更新分支的ABI/nativeLibraryDir此时也可能尚未定，源码TODO明确说稍后会重设。
 
 ## 103. 全新非system包的用户默认是stopped且notLaunched
 

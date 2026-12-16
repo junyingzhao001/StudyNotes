@@ -42,6 +42,16 @@ flowchart TD
 
 `startLoaderForResults`通过`MODEL_EXECUTOR.post(mLoaderTask)`执行。它不是Launcher主线程，也不是任意Binder线程；同一个模型更新队列还承载包变化等ModelUpdateTask。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/LauncherModel.java`，`startLoaderForResults`）：
+
+```java
+// Always post the loader task, instead of running directly (even on same thread) so
+// that we exit any nested synchronized blocks
+MODEL_EXECUTOR.post(mLoaderTask);
+```
+
+这里的`post`也是锁边界：先退出当前嵌套的`synchronized`，再让Loader任务排队执行；它不等于“现在已加载完”。
+
 ## 7. 为什么总是post而不直接run
 
 源码注释说明：即使调用者已经在同线程，也要post，先退出可能嵌套的`synchronized`块。这样避免拿着Model锁直接进入长时间加载。

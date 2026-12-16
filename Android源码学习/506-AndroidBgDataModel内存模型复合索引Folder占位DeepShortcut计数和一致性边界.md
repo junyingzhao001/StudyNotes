@@ -33,6 +33,14 @@ flowchart TD
 
 注释称它保存LauncherModel创建的shortcuts、folders和widgets，键是数据库`_id`。常规持久化item应在此可按ID找到。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/model/BgDataModel.java`）：
+
+```java
+public final IntSparseArrayMap<ItemInfo> itemsIdMap = new IntSparseArrayMap<>();
+```
+
+这行证明的是“按ID索引”的容器类型；哪些对象何时进入它，还要继续核对`addItem()`和Loader读取分支，不能只凭字段声明断言绝对全量。
+
 ## 6. “最接近”而不是绝对全量
 
 `findOrMakeFolder`可先造占位Folder并只放入folders；真实Folder行尚未读取时，它没有有效持久化ID状态，也未进入itemsIdMap。

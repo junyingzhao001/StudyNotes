@@ -142,8 +142,9 @@ secondary 路径是在 App 私有数据中运行期出现的；system_server 通
 
 ## 16. 第一段关键源码：报告先通知 PMS，再尝试本地 profile
 
+摘自App进程使用的`frameworks/base/core/java/android/app/DexLoadReporter.java:88-112`，不是system_server中的`SystemServerDexLoadReporter`；下段保留原语句顺序，仅去掉类体公共缩进：
+
 ```java
-// frameworks/base/core/java/android/app/DexLoadReporter.java
 @Override
 public void report(Map<String, String> classLoaderContextMap) {
     if (classLoaderContextMap.isEmpty()) {
@@ -151,11 +152,16 @@ public void report(Map<String, String> classLoaderContextMap) {
         return;
     }
 
+    // Notify the package manager about the dex loads unconditionally.
+    // The load might be for either a primary or secondary dex file.
     notifyPackageManager(classLoaderContextMap);
+    // Check for secondary dex files and register them for profiling if possible.
+    // Note that we only register the dex paths belonging to the first class loader.
     registerSecondaryDexForProfiling(classLoaderContextMap.keySet());
 }
 
 private void notifyPackageManager(Map<String, String> classLoaderContextMap) {
+    // Get the class loader names for the binder call.
     String packageName = ActivityThread.currentPackageName();
     try {
         ActivityThread.getPackageManager().notifyDexLoad(packageName,
@@ -166,7 +172,7 @@ private void notifyPackageManager(Map<String, String> classLoaderContextMap) {
 }
 ```
 
-顺序只表示 App 进程先发 Binder，再做本地 profile 处理；因为 AIDL 是 oneway，它不表示 PMS 已经处理完成。
+顺序只表示 App 进程先发 Binder，再做本地 profile 处理；因为 AIDL 是 oneway，它不表示 PMS 已经处理完成。源码注释还限定：本地profile注册只取第一个class loader所属的dex路径，不应把它说成这次上报map中所有路径都必然注册profile。
 
 ## 17. oneway 的错误边界
 
@@ -332,8 +338,9 @@ ART 把 PCL（PathClassLoader）、DLC（DelegateLastClassLoader）、classpath 
 
 ## 40. 第二段关键源码：相同路径的使用模式只做保守合并
 
+摘自`frameworks/base/services/core/java/com/android/server/pm/dex/PackageDexUsage.java:812-830`的连续方法，展示时去掉类体公共缩进：
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/dex/PackageDexUsage.java
 private boolean merge(DexUseInfo dexUseInfo) {
     boolean oldIsUsedByOtherApps = mIsUsedByOtherApps;
     mIsUsedByOtherApps = mIsUsedByOtherApps || dexUseInfo.mIsUsedByOtherApps;
@@ -344,12 +351,13 @@ private boolean merge(DexUseInfo dexUseInfo) {
     if (isUnsupportedContext(mClassLoaderContext)) {
         mClassLoaderContext = dexUseInfo.mClassLoaderContext;
     } else if (!Objects.equals(mClassLoaderContext, dexUseInfo.mClassLoaderContext)) {
+        // We detected a context change.
         mClassLoaderContext = VARIABLE_CLASS_LOADER_CONTEXT;
     }
 
-    return updateIsas
-            || oldIsUsedByOtherApps != mIsUsedByOtherApps
-            || updateLoadingPackages
+    return updateIsas ||
+            (oldIsUsedByOtherApps != mIsUsedByOtherApps) ||
+            updateLoadingPackages
             || !Objects.equals(oldClassLoaderContext, mClassLoaderContext);
 }
 ```
@@ -536,32 +544,37 @@ post-boot job 故意不设置 CHECK_FOR_PROFILES_UPDATES，以避免开机阶段
 
 ## 70. 第三段关键源码：secondary 把可疑 context 降为 extract
 
+下面是`frameworks/base/services/core/java/com/android/server/pm/PackageDexOptimizer.java:445-469`中`dexOptSecondaryDexPathLI()`的连续片段，展示时去掉方法体公共缩进；前面的`isDexoptOnlySharedDex`早期跳过不在这段内：
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageDexOptimizer.java
 String compilerFilter = getRealCompilerFilter(info, options.getCompilerFilter(),
         dexUseInfo.isUsedByOtherApps());
+// Get the dexopt flags after getRealCompilerFilter to make sure we get the correct flags.
+// Secondary dex files are currently not compiled at boot.
 int dexoptFlags = getDexFlags(info, compilerFilter, options) | DEXOPT_SECONDARY_DEX;
-
-if (info.deviceProtectedDataDir != null
-        && FileUtils.contains(info.deviceProtectedDataDir, path)) {
+// Check the app storage and add the appropriate flags.
+if (info.deviceProtectedDataDir != null &&
+        FileUtils.contains(info.deviceProtectedDataDir, path)) {
     dexoptFlags |= DEXOPT_STORAGE_DE;
-} else if (info.credentialProtectedDataDir != null
-        && FileUtils.contains(info.credentialProtectedDataDir, path)) {
+} else if (info.credentialProtectedDataDir != null &&
+        FileUtils.contains(info.credentialProtectedDataDir, path)) {
     dexoptFlags |= DEXOPT_STORAGE_CE;
 } else {
+    Slog.e(TAG, "Could not infer CE/DE storage for package " + info.packageName);
     return DEX_OPT_FAILED;
 }
-
 String classLoaderContext = null;
 if (dexUseInfo.isUnsupportedClassLoaderContext()
         || dexUseInfo.isVariableClassLoaderContext()) {
+    // If we have an unknown (not yet set), or a variable class loader chain. Just extract
+    // the dex file.
     compilerFilter = "extract";
 } else {
     classLoaderContext = dexUseInfo.getClassLoaderContext();
 }
 ```
 
-“context 不稳定”并非照常做激进 AOT；普通 App secondary 退到 extract，system_server 路径则直接跳过。
+“context 不稳定”并非照常做激进 AOT；普通 App secondary 退到 extract，system_server 路径则直接跳过。这个摘录从`dexOptSecondaryDexPathLI()`完成`isDexoptOnlySharedDex`早期跳过判断之后开始，展示的是进入优化流程时的filter、storage和context处理。
 
 还要留意 r48 的执行顺序：`dexoptFlags` 先按原目标 filter 计算，之后才因 variable/unsupported context 把 `compilerFilter` 改成 `extract`，且没有重新计算 flags。因此传给 installd 的 filter 已退化，但 profile-guided/public/app-image 等位仍可能反映原目标；不能把它描述成“从头按 extract 重新生成了一套完全一致的 flags”。
 

@@ -81,7 +81,7 @@ resolution路径允许初始化线程在`IsInitializing()`时取得真实代码�
 
 ## 13. r48真实测试怎样守住这个边界
 
-`art/test/694-clinit-jit/src/Main.java`专门让一个static方法在`<clinit>`期间变热并可能被JIT编译，同时让另一线程尝试调用它。测试注释明确要求入口在类初始化完成前继续保持resolution入口：
+`art/test/694-clinit-jit/src/Main.java:19-84`专门让一个static方法在`<clinit>`期间变热并可能被JIT编译，同时让另一线程尝试调用它。以下完整保留测试内部类；测试注释明确要求入口在类初始化完成前继续保持resolution入口：
 
 ```java
 public static class InnerInitialized {
@@ -125,6 +125,7 @@ public static class InnerInitialized {
           throw new Error("Expected 42, got " + value);
         }
       }
+
       public int $noinline$runInternalHotMethod(boolean invokeStaticMethod) {
         if (invokeStaticMethod) {
           // The bug used to be here: the compiled code of $noinline$runInternalHotMethod
@@ -264,12 +265,14 @@ public class MethodCall extends MethodCallBase {
         System.out.println("  MethodCall ctor");
     }
 
+    /* overridden method */
     int tryThing() {
         int val = super.tryThing();
         Main.assertTrue(val == 7);
         return val;
     }
 
+    /* do-nothing private instance method */
     private void directly() {}
 
     /*
@@ -431,9 +434,9 @@ r48注释承认后续冲突可能让旧LinearAlloc表泄漏，并发线程还可
 
 `art/test/966-default-conflict`把`Iface`与`src2/Iface2`放入不同输入，让二者都声明`sayHi()`默认实现，再让`Main`同时实现它们。测试在调用处明确区分AME与预期ICCE：
 
+先看`src/Iface.java`的完整接口体：
+
 ```java
-// 以下三条“文件”注释由本文添加，代码体逐字摘录。
-// 文件：src/Iface.java
 public interface Iface {
   public default String sayHi() {
     return "Hi";
@@ -442,36 +445,40 @@ public interface Iface {
     return "CHARGE";
   }
 }
+```
 
-// 文件：src2/Iface2.java
+另一个输入`src2/Iface2.java`也声明同名默认方法：
+
+```java
 public interface Iface2 {
   public default String sayHi() {
     return "hello";
   }
 }
+```
 
-// 文件：src/Main.java（只摘录类声明和callIface）
-class Main implements Iface, Iface2 {
-  public static void callIface(Iface m) {
-    System.out.println("Calling non-conflicting function on Iface");
-    System.out.println(m.charge());
-    System.out.println("Calling conflicting function on Iface");
-    try {
-      System.out.println(m.sayHi());
-      System.out.println("Unexpected no error Thrown on Iface");
-    } catch (AbstractMethodError e) {
-      System.out.println("Unexpected AME Thrown on Iface");
-    } catch (IncompatibleClassChangeError e) {
-      System.out.println("Expected ICCE Thrown on Iface");
-    }
-    System.out.println("Calling non-conflicting function on Iface");
-    System.out.println(m.charge());
-    return;
+`src/Main.java`的类声明是`class Main implements Iface, Iface2`；`callIface()`位于`main()`与`callMain()`之后，下面只摘录该方法，不把被省略的方法伪装成不存在：
+
+```java
+public static void callIface(Iface m) {
+  System.out.println("Calling non-conflicting function on Iface");
+  System.out.println(m.charge());
+  System.out.println("Calling conflicting function on Iface");
+  try {
+    System.out.println(m.sayHi());
+    System.out.println("Unexpected no error Thrown on Iface");
+  } catch (AbstractMethodError e) {
+    System.out.println("Unexpected AME Thrown on Iface");
+  } catch (IncompatibleClassChangeError e) {
+    System.out.println("Expected ICCE Thrown on Iface");
   }
+  System.out.println("Calling non-conflicting function on Iface");
+  System.out.println(m.charge());
+  return;
 }
 ```
 
-这段测试源码刻意跨输入构造javac平常会拒绝的最终组合，所以不能照抄成普通单模块应用示例；它用于验证ART面对已有DEX时的运行时语义。
+这组测试源码刻意跨输入构造javac平常会拒绝的最终组合，所以不能照抄成普通单模块应用示例；它用于验证ART面对已有DEX时的运行时语义。三段出自不同文件或不同位置，不能拼成一个连续源码文件。
 
 ## 64. AME与ICCE的分界
 

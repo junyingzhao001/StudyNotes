@@ -534,7 +534,32 @@ ZygoteInit Java native方法由AndroidRuntime startReg绑定到`gCurRuntime->onZ
 
 它调用`nativeSetExitWithoutCleanup(true)`，避免Android应用`System.exit()`走完整Runtime shutdown导致Binder/残留线程异常；再设置VM targetSdk与disabled compat changes，解析目标Class/args并结束trace。然后只返回`findStaticMain()`得到的Runnable，不在此栈中直接调用main。
 
-这里还不能把“返回应用Runnable”叫作ART的`startup_completed_`。稍后Java层可经`VMRuntime.notifyStartupCompleted()`进入`Runtime::NotifyStartupCompleted()`，ProfileSaver超时路径也可能通知，所以native端用CAS保证只执行第一次。第一次通知把`NotifyStartupCompletedTask`投入HeapTask处理器：禁用app image的pre-resolved strings、通过empty checkpoint避开并发访问、释放app image metadata，再删除仅供app image加载使用的Runtime线程池；同时唤醒ProfileSaver。这个异步资源收尾既不是`Runtime::Start()`，也不是`finished_starting_`。
+这里还不能把“返回应用Runnable”叫作ART的`startup_completed_`。稍后Java层可经`VMRuntime.notifyStartupCompleted()`进入`Runtime::NotifyStartupCompleted()`，ProfileSaver超时路径也可能通知，所以native端用CAS只接受第一次通知。**CAS置位只说明通知被接收，不证明清理已入队，更不证明清理已执行。**
+
+随后调用`Heap::AddHeapTask()`尝试排入`NotifyStartupCompletedTask`；若Runtime正在shutdown、当前线程处理stack overflow等导致`CanAddHeapTask()`拒绝，源码只记一条VLOG，状态位仍为true，后续通知也不会重试该任务。只有任务的`Run()`实际执行时，才会禁用app image的pre-resolved strings、通过empty checkpoint避开并发访问、释放app image metadata，再删除仅供app image加载使用的Runtime线程池。`ProfileSaver::NotifyStartupCompleted()`则在入队尝试之后另行调用。这些层次都不是`Runtime::Start()`或`finished_starting_`的同义词。
+
+`art/runtime/runtime.cc:3002-3019`中的完成点逐字如下；注意失败分支并未回滚`startup_completed_`：
+
+```cpp
+void Runtime::NotifyStartupCompleted() {
+  bool expected = false;
+  if (!startup_completed_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+    // Right now NotifyStartupCompleted will be called up to twice, once from profiler and up to
+    // once externally. For this reason there are no asserts.
+    return;
+  }
+
+  VLOG(startup) << "Adding NotifyStartupCompleted task";
+  // Use the heap task processor since we want to be exclusive with the GC and we don't want to
+  // block the caller if the GC is running.
+  if (!GetHeap()->AddHeapTask(new NotifyStartupCompletedTask)) {
+    VLOG(startup) << "Failed to add NotifyStartupCompletedTask";
+  }
+
+  // Notify the profiler saver that startup is now completed.
+  ProfileSaver::NotifyStartupCompleted();
+}
+```
 
 ## 108. Runnable为什么要等Zygote设置栈退出后再运行
 
@@ -640,7 +665,7 @@ echo 'OK: 单线程fork门禁、child差异化hook与父子公共恢复已核对
 
 ## 117. 本章复读后主动修正的易混表述
 
-第一，Runtime单例已发布不等于Init成功；Init成功也不等于started。第二，`started_`在核心JNI注册前提前置位，`finished_starting_`后仍有trace/profile工作；更晚的`startup_completed_`是幂等通知和异步资源收尾，三者不能合并。第三，ART native、core JNI_OnLoad和framework JNI分三批。第四，WellKnownClasses的Class是global ref，field/method ID还可能在fork后因JNI ID模式改变而重缓存。第五，RuntimeInit.preForkInit只在Zygote Java启动时做一次，ZygoteHooks.preFork才每次fork执行；共享ZygoteSpace也只在尚不存在时创建。第六，nativeZygoteInit实际启动Binder pool，不重建ART。第七，findStaticMain的旧throw注释与r48 Runnable返回不一致。第八，child zygote会跳过普通app post-fork线程设施。
+第一，Runtime单例已发布不等于Init成功；Init成功也不等于started。第二，`started_`在核心JNI注册前提前置位，`finished_starting_`后仍有trace/profile工作；更晚的`startup_completed_`是幂等通知状态，不保证清理任务成功入队或已运行，三者不能合并。第三，ART native、core JNI_OnLoad和framework JNI分三批。第四，WellKnownClasses的Class是global ref，field/method ID还可能在fork后因JNI ID模式改变而重缓存。第五，RuntimeInit.preForkInit只在Zygote Java启动时做一次，ZygoteHooks.preFork才每次fork执行；共享ZygoteSpace也只在尚不存在时创建。第六，nativeZygoteInit实际启动Binder pool，不重建ART。第七，findStaticMain的旧throw注释与r48 Runnable返回不一致。第八，child zygote会跳过普通app post-fork线程设施。
 
 ## 118. 自测题
 

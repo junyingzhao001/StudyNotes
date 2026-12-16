@@ -8,7 +8,7 @@
 
 ## 2. 一句话定位
 
-通知投递不是一次Binder调用，而是一条带多次重新裁决的异步管线：客户端先规范化Notification，NMS验证发布身份并构造Record，主Looper排队、给Assistant一个短窗口、重新提取Ranking信号并存入活动集合，再把每个Listener可见的SBN与RankingMap异步送出；SystemUI还会自行过滤、分桶、膨胀视图并决定通知栏、HUN、AOD pulse、Bubble或全屏Intent。
+通知投递不是一次Binder调用，而是一条带多次重新裁决的异步管线：客户端先规范化Notification，NMS验证发布身份并构造Record，主Looper排队；若启用了Assistant，再给它一个短窗口；之后重新提取Ranking信号并存入活动集合，把每个Listener可见的SBN与RankingMap异步送出。SystemUI还会自行过滤、分桶、膨胀视图并决定通知栏、HUN、AOD pulse、Bubble或全屏Intent。
 
 ## 3. 先分九本账
 
@@ -27,7 +27,7 @@ flowchart TD
     BINDER --> PRE["NMS Binder线程：身份/RemoteViews/Channel/Record/硬门"]
     PRE --> MAIN["system_server主Looper EnqueueRunnable"]
     MAIN --> ENQ["mEnqueuedNotifications"]
-    ENQ --> NAS["Assistant回调 + 最多约200ms抢先窗口"]
+    ENQ --> NAS["若Assistant启用：回调 + 约200ms抢先窗口；否则直接安排Post"]
     NAS --> POST["PostNotificationRunnable"]
     POST --> ACTIVE["mNotificationList + mNotificationsByKey"]
     ACTIVE --> EX["Extractors + Zen + 两阶段排序"]
@@ -96,22 +96,35 @@ Channel为null时记录包含pkg/channel/id/tag/uid的错误；若包级通知�
 
 ## 20. Record构造立即固化多项派生事实
 
+下面是`frameworks/base/services/core/java/com/android/server/notification/NotificationRecord.java:201-226`的连续构造器。它不仅计算Channel派生的声音、震动与重要性，也保存原始flags、时间、Context和统计对象；不要把构造理解成只填几个展示属性：
+
 ```java
-public NotificationRecord(Context context, StatusBarNotification sbn,
-        NotificationChannel channel) {
-    this.sbn = sbn;
-    mTargetSdkVersion = LocalServices.getService(PackageManagerInternal.class)
-            .getPackageTargetSdkVersion(sbn.getPackageName());
-    mChannel = channel;
-    mPreChannelsNotification = isPreChannelsNotification();
-    mSound = calculateSound();
-    mVibration = calculateVibration();
-    mAttributes = calculateAttributes();
-    mImportance = calculateInitialImportance();
-    mLight = calculateLights();
-    calculateUserSentiment();
-    calculateGrantableUris();
-}
+    public NotificationRecord(Context context, StatusBarNotification sbn,
+            NotificationChannel channel) {
+        this.sbn = sbn;
+        mTargetSdkVersion = LocalServices.getService(PackageManagerInternal.class)
+                .getPackageTargetSdkVersion(sbn.getPackageName());
+        mAm = ActivityManager.getService();
+        mUgmInternal = LocalServices.getService(UriGrantsManagerInternal.class);
+        mOriginalFlags = sbn.getNotification().flags;
+        mRankingTimeMs = calculateRankingTimeMs(0L);
+        mCreationTimeMs = sbn.getPostTime();
+        mUpdateTimeMs = mCreationTimeMs;
+        mInterruptionTimeMs = mCreationTimeMs;
+        mContext = context;
+        stats = new NotificationUsageStats.SingleNotificationStats();
+        mChannel = channel;
+        mPreChannelsNotification = isPreChannelsNotification();
+        mSound = calculateSound();
+        mVibration = calculateVibration();
+        mAttributes = calculateAttributes();
+        mImportance = calculateInitialImportance();
+        mLight = calculateLights();
+        mAdjustments = new ArrayList<>();
+        mStats = new NotificationStats();
+        calculateUserSentiment();
+        calculateGrantableUris();
+    }
 ```
 
 这发生在NMS Binder线程，且URI校验可能抛异常；Record不是主线程Post时才建立的空壳。
@@ -166,7 +179,7 @@ NMS尝试取得有效Shortcut，失败只日志并让`mShortcutInfo=null`；普�
 
 ## 33. blocked在Post前会再检查一次
 
-初次`checkDisqualifyingFeatures()`检查App、Group与Record importance；Assistant窗口或用户设置可能在之后改变importance，因此`PostNotificationRunnable`开头再`isBlocked(r)`。日志写“blocked by assistant request”只是泛化文本，真实原因也可能是用户刚关闭Group/App。
+初次`checkDisqualifyingFeatures()`检查App、Group与Record importance；Assistant窗口或用户设置可能在之后改变状态，因此`PostNotificationRunnable`开头再`isBlocked(r)`。日志写“blocked by assistant request”只是泛化文本，真实原因也可能是用户刚关闭Group/App。不过这里的二次检查重新读的是**包级importance**和**Record所带组ID对应的Group blocked**，Channel层仍用`r.getImportance()`；最新Channel要到后面的`NotificationChannelExtractor`才刷新。它不能单独保证刚关闭的Channel一定被此处挡住，Channel关闭另有异步取消已发布/待发布记录的路径；详见第533章第102—104节。
 
 ## 34. PendingIntent获得短期后台启动通路
 
@@ -176,9 +189,15 @@ NMS遍历`notification.allPendingIntents`，按DeviceIdle提供的通知白名�
 
 NMS清调用身份后查询package importance是否FOREGROUND，再把boolean传入EnqueueRunnable。后台应用的BubbleMetadata会被清`AUTO_EXPAND`与`SUPPRESS_NOTIFICATION`，但metadata本体未必删除。这个前台状态是查询时快照，不是全流程监听。
 
-## 36. Binder返回前后的明确分界
+## 36. 同步责任与异步队列的分界
 
-身份、服务端fix、Channel、Record、URI、硬门、PendingIntent白名单和foreground查询都在Binder方法里；最后`mHandler.post()`后返回应用。Enqueue list、Assistant、active list、Ranking、声音与Listener全部在返回之后。因此notify调用慢也可能卡在Binder预处理，并非只做一次轻量排队。
+身份、服务端fix、Channel、Record、URI、硬门、PendingIntent白名单和foreground查询都在Binder方法里。`NotificationManagerService.java:5880`的方法结束前关键语句逐字是：
+
+```java
+mHandler.post(new EnqueueNotificationRunnable(userId, r, isAppForeground));
+```
+
+这里的关键保证是“Binder方法**不等待**Enqueue/Post、Assistant、Ranking、声音与Listener完成”，而不是“这些动作必定在应用收到返回之后才开始”。`post()`把任务交给system_server主Looper；它与正在结束的Binder线程并行，主Looper可能在Binder答复到达应用之前就取走任务，也可能晚很多。可以按时间想象：T0 Binder投任务，T1主Looper开始处理，T2 Binder答复到达应用；也可能T1与T2交换顺序。两种都符合源码。`notify()`返回只说明同步路径没有以异常终止，不能当作这几本异步账已完成；同时，notify调用慢仍可能卡在Binder预处理，并非只做一次轻量排队。
 
 ## 37. EnqueueRunnable在NMS主Looper串行执行
 
@@ -206,13 +225,21 @@ Notification设置`timeoutAfter>0`时，Enqueue阶段用精确allow-while-idle A
 
 ## 43. Assistant启用时固定延迟200ms
 
+`NotificationManagerService.java:6494-6505`的连续方法如下。真正的Runnable参数名是`runnable`；只有Assistant已启用才调用`onNotificationEnqueuedLocked()`并延迟post，常量`DELAY_FOR_ASSISTANT_TIME`在同文件第384行定义为200毫秒：
+
 ```java
-if (mAssistants.isEnabled()) {
-    mAssistants.onNotificationEnqueuedLocked(r);
-    mHandler.postDelayed(postRunnable, DELAY_FOR_ASSISTANT_TIME); // 200 ms
-} else {
-    mHandler.post(postRunnable);
-}
+    @GuardedBy("mNotificationLock")
+    protected void postPostNotificationRunnableMaybeDelayedLocked(
+            NotificationRecord r,
+            PostNotificationRunnable runnable) {
+        // tell the assistant service about the notification
+        if (mAssistants.isEnabled()) {
+            mAssistants.onNotificationEnqueuedLocked(r);
+            mHandler.postDelayed(runnable, DELAY_FOR_ASSISTANT_TIME);
+        } else {
+            mHandler.post(runnable);
+        }
+    }
 ```
 
 这是给Assistant“抢先调整”的时间窗，不是等待Assistant确认的Future、Condition或事务屏障。Assistant接口文档要求约100ms返回，但NMS代码延迟常量是200ms。
@@ -299,12 +326,24 @@ Visibility把Channel锁屏visibility写到Record；Badge综合全局、App、Cha
 
 ## 64. Preliminary Comparator先做大类排序
 
+以下逐字摘自`frameworks/base/services/core/java/com/android/server/notification/NotificationComparator.java`开头的两级比较；后续颜色、ongoing、消息、联系人等规则需要继续读同一方法，不能把省略项写成Java源码。
+
 ```java
-if (leftHighImportance != rightHighImportance) return highFirst;
-if (left.getRankingScore() != right.getRankingScore()) return scoreHighFirst;
-// colorized、important ongoing、messaging、people/contact、精确importance、DND priority...
-if (left.isInterruptive() != right.isInterruptive()) return interruptiveFirst;
-return newestRankingTimeFirst;
+final int leftImportance = left.getImportance();
+final int rightImportance = right.getImportance();
+final boolean isLeftHighImportance = leftImportance >= IMPORTANCE_DEFAULT;
+final boolean isRightHighImportance = rightImportance >= IMPORTANCE_DEFAULT;
+
+if (isLeftHighImportance != isRightHighImportance) {
+    // by importance bucket, high importance higher than low importance
+    return -1 * Boolean.compare(isLeftHighImportance, isRightHighImportance);
+}
+
+// If a score has been assigned by notification assistant service, use this service
+// rank results within each bucket instead of this comparator implementation.
+if (left.getRankingScore() != right.getRankingScore()) {
+    return -1 * Float.compare(left.getRankingScore(), right.getRankingScore());
+}
 ```
 
 Assistant score只在高/低大bucket相同后比较；随后还有颜色、通话/媒体/FGS、联系人、应用priority和时间等规则。
@@ -512,17 +551,29 @@ sequenceDiagram
     A->>B: enqueueNotificationWithTag（同步）
     B->>B: 身份、Channel、Record、硬门
     B->>M: post EnqueueRunnable
-    B-->>A: Binder返回
-    M->>M: 加入enqueued并通知Assistant
-    M->>M: 延迟Post约200ms
-    M->>M: active + extract + sort + effects
-    M->>L: 异步Listener Binder
-    L->>U: Handler posted/ranking消息
-    U->>U: Entry、filter、inflate、View/HUN/Bubble
-    R->>R: 后续sort/reconsideration
-    R->>M: schedule RankingUpdate
-    M->>L: onNotificationRankingUpdate
+    par Binder答复
+        B-->>A: 返回（不等待主Looper）
+    and 主Looper投递
+        M->>M: 加入enqueued
+        alt Assistant已启用
+            M->>M: 发Assistant回调，延迟Post约200ms
+        else Assistant未启用
+            M->>M: 直接post PostRunnable
+        end
+        M->>M: active + extract + sort + effects
+        par 首次Listener与UI
+            M->>L: 异步Listener Binder
+            L->>U: Handler posted/ranking消息
+            U->>U: Entry、filter、inflate、View/HUN/Bubble
+        and 独立Ranking更新
+            R->>R: sort/reconsideration
+            R->>M: schedule RankingUpdate
+            M->>L: onNotificationRankingUpdate
+        end
+    end
 ```
+
+图中`par`表达线程/队列之间允许交错，**不是**承诺每条通知都触发一次独立RankingUpdate；没有额外排序变化时可以只有posted附带的Ranking快照。
 
 ## 110. 三种“排序”不要混在一起
 

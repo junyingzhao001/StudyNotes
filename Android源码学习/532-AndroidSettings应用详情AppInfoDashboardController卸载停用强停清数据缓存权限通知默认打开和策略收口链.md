@@ -78,32 +78,49 @@ Dashboard的try成功会覆盖`mPackageInfo`，但catch只记录日志，没有�
 
 ## 15. Controller装配的关键源码
 
+下面两段分别来自 `AppInfoDashboardFragment.onAttach()` 和 `createPreferenceControllers()`，不是同一连续方法。前者取出XML创建的Controller并注入父Fragment；后者明确创建按钮与默认角色等代码Controller。
+
 ```java
-@Override
-public void onAttach(Context context) {
-    super.onAttach(context);
-    final String packageName = getPackageName();
-    use(AppStoragePreferenceController.class).setParentFragment(this);
-    use(AppNotificationPreferenceController.class).setParentFragment(this);
-    use(AppPermissionPreferenceController.class).setParentFragment(this);
-    use(AppPermissionPreferenceController.class).setPackageName(packageName);
-    use(AppOpenByDefaultPreferenceController.class)
-            .setPackageName(packageName)
-            .setParentFragment(this);
+use(AppNotificationPreferenceController.class).setParentFragment(this);
+
+use(AppOpenByDefaultPreferenceController.class)
+        .setPackageName(packageName)
+        .setParentFragment(this);
+
+use(AppPermissionPreferenceController.class).setParentFragment(this);
+use(AppPermissionPreferenceController.class).setPackageName(packageName);
+```
+
+```java
+final String packageName = getPackageName();
+final List<AbstractPreferenceController> controllers = new ArrayList<>();
+final Lifecycle lifecycle = getSettingsLifecycle();
+
+// The following are controllers for preferences that needs to refresh the preference state
+// when app state changes.
+controllers.add(
+        new AppHeaderViewPreferenceController(context, this, packageName, lifecycle));
+
+for (AbstractPreferenceController controller : controllers) {
+    mCallbacks.add((Callback) controller);
 }
 
-@Override
-protected List<AbstractPreferenceController> createPreferenceControllers(Context context) {
-    retrieveAppEntry();
-    if (mPackageInfo == null) return null;
-    controllers.add(new AppHeaderViewPreferenceController(
-            context, this, packageName, lifecycle));
-    controllers.add(new AppButtonsPreferenceController(
-            (SettingsActivity) getActivity(), this, lifecycle, packageName, mState,
-            REQUEST_UNINSTALL, REQUEST_REMOVE_DEVICE_ADMIN));
-    // 后面还有电池、内存与五种默认角色快捷入口
-    return controllers;
-}
+// The following are controllers for preferences that don't need to refresh the preference
+// state when app state changes.
+mInstantAppButtonPreferenceController =
+        new InstantAppButtonsPreferenceController(context, this, packageName, lifecycle);
+controllers.add(mInstantAppButtonPreferenceController);
+mAppButtonsPreferenceController = new AppButtonsPreferenceController(
+        (SettingsActivity) getActivity(), this, lifecycle, packageName, mState,
+        REQUEST_UNINSTALL, REQUEST_REMOVE_DEVICE_ADMIN);
+controllers.add(mAppButtonsPreferenceController);
+controllers.add(new AppBatteryPreferenceController(context, this, packageName, lifecycle));
+controllers.add(new AppMemoryPreferenceController(context, this, lifecycle));
+controllers.add(new DefaultHomeShortcutPreferenceController(context, packageName));
+controllers.add(new DefaultBrowserShortcutPreferenceController(context, packageName));
+controllers.add(new DefaultPhoneShortcutPreferenceController(context, packageName));
+controllers.add(new DefaultEmergencyShortcutPreferenceController(context, packageName));
+controllers.add(new DefaultSmsShortcutPreferenceController(context, packageName));
 ```
 
 第一组是“取已由XML创建的对象再注入”，第二组是“由Java直接创建”；最终仍按Preference key绑定到同一棵屏幕树。
@@ -304,20 +321,36 @@ Settings用`sendOrderedBroadcastAsUser(intent,UserHandle.CURRENT,...)`，虽在e
 
 ## 58. Settings到AMS强停的关键源码
 
+以下三段分别来自 `packages/apps/Settings/src/com/android/settings/applications/appinfo/AppButtonsPreferenceController.java:552`、`frameworks/base/core/java/android/app/ActivityManager.java:4001` 和 `frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java:4451`。它们分属不同方法和进程，**每段内部是源码摘录，三段之间不是连续代码**。Settings发起调用后还刷新本地 `AppEntry`，而AMS先更新包的 stopped 状态，只有用户正在运行才做运行态清理。
+
 ```java
-// Settings: 用户确认后
 ActivityManager am = (ActivityManager) mActivity.getSystemService(
         Context.ACTIVITY_SERVICE);
+Log.d(TAG, "Stopping package " + pkgName);
 am.forceStopPackage(pkgName);
-mState.invalidatePackage(pkgName, UserHandle.getUserId(mAppEntry.info.uid));
+int userId = UserHandle.getUserId(mAppEntry.info.uid);
+mState.invalidatePackage(pkgName, userId);
+ApplicationsState.AppEntry newEnt = mState.getEntry(pkgName, userId);
+if (newEnt != null) {
+    mAppEntry = newEnt;
+}
+updateForceStopButton();
+```
 
-// ActivityManager: 使用Context的userId跨Binder
+```java
 public void forceStopPackage(String packageName) {
     forceStopPackageAsUser(packageName, mContext.getUserId());
 }
+```
 
-// AMS: 先把每用户package置为stopped，再执行运行态清理
-pm.setPackageStoppedState(packageName, true, user);
+```java
+try {
+    pm.setPackageStoppedState(packageName, true, user);
+} catch (RemoteException e) {
+} catch (IllegalArgumentException e) {
+    Slog.w(TAG, "Failed trying to unstop package "
+            + packageName + ": " + e);
+}
 if (mUserController.isUserRunning(user, 0)) {
     forceStopPackageLocked(packageName, pkgUid, "from pid " + callingPid);
     finishForceStopPackageLocked(packageName, pkgUid);
@@ -412,6 +445,8 @@ PMS在自己的Handler异步执行，对DE、CE和external storage分别以`FLAG
 
 ## 80. 清数据从按钮到系统服务的时序
 
+下图只画**校验通过且交给PMS的正常路径**；无效包名立即返回、PMS Binder调用抛`RemoteException`等分支见第81节，不能从图推断这些分支也会收到最终回调。
+
 ```mermaid
 sequenceDiagram
     participant UI as AppStorageSettings主线程
@@ -424,44 +459,92 @@ sequenceDiagram
     AM->>AMS: Binder(package, keepState=false, currentUser)
     AMS->>AMS: 权限/受保护包检查并先force-stop、移除recent task
     AMS->>PMS: clearApplicationUserData()
-    PMS-->>PMS: Handler异步任务
-    AMS->>AMS: 清URI grant/通知/jobs/alarms
-    AMS-->>UI: boolean=true表示请求已接受
-    PMS->>I: 清DE/CE/external、重置权限和keystore
-    I-->>PMS: 完成或异常被日志化
-    PMS-->>AMS: observer(succeeded)
-    AMS->>AMS: PACKAGE_DATA_CLEARED广播
-    AMS-->>UI: observer最终回调
-    UI->>UI: 标记data/cache已清并重启size Loader
+    par AMS继续执行
+        AMS->>AMS: 清URI grant/通知/jobs/alarms
+        AMS-->>UI: boolean=true表示走到AMS方法末尾，不代表PMS完成
+    and PMS Handler异步任务
+        PMS->>I: 清DE/CE/external、重置权限和keystore
+        I-->>PMS: 完成或异常被日志化
+        PMS-->>AMS: observer(succeeded)
+        AMS->>AMS: PACKAGE_DATA_CLEARED广播
+        AMS-->>UI: observer最终回调
+        UI->>UI: 标记data/cache已清并重启size Loader
+    end
 ```
 
 ## 81. 清数据“接受”与“完成”的关键源码
 
+前三段分别摘自 `AppStorageSettings.initiateClearUserData()`、`ActivityManagerService.clearApplicationUserData()` 和 `PackageManagerService.clearApplicationUserData()`；后文再补一段AMS方法尾部。它们属于不同进程/方法，不能当作一次同步调用栈逐行执行。正常路径中AMS在交给PMS后还清理URI授权、通知、Job和Alarm，但是否保留部分状态受 `keepState` 条件控制；PMS把真正清理排入 Handler，完成结果由 observer 回传。
+
 ```java
-// Settings：boolean只表示AMS接受请求
 boolean res = am.clearApplicationUserData(packageName, mClearDataObserver);
 if (!res) {
+    // Clearing data failed for some obscure reason. Just log error for now
+    Log.i(TAG, "Couldn't clear application user data for package:" + packageName);
     showDialogInner(DLG_CANNOT_CLEAR_DATA, 0);
 } else {
     mButtonsPref.setButton1Text(R.string.recompute_size);
 }
-
-// AMS：PMS异步清磁盘，同时清其他系统账
-pm.clearApplicationUserData(packageName, localObserver, resolvedUserId);
-mUgmInternal.removeUriPermissionsForPackage(packageName, resolvedUserId, true, false);
-NotificationManager.getService().clearData(packageName, appInfo.uid,
-        uid == appInfo.uid);
-js.cancelJobsForUid(appInfo.uid, "clear data");
-ami.removeAlarmsForUid(appInfo.uid);
-
-// PMS：真正工作排入Handler，最终才通知observer
-mHandler.post(() -> {
-    succeeded = clearApplicationUserDataLIF(packageName, userId);
-    observer.onRemoveCompleted(packageName, succeeded);
-});
 ```
 
-把第一个boolean叫“清理完成结果”会误导；真正完成点是后面的observer。
+```java
+// Clear application user data
+pm.clearApplicationUserData(packageName, localObserver, resolvedUserId);
+
+if (appInfo != null) {
+    // Restore already established notification state and permission grants,
+    // so it told us to keep those intact -- it's about to emplace app data
+    // that is appropriate for those bits of system state.
+    if (!keepState) {
+        // Remove all permissions granted from/to this package
+        mUgmInternal.removeUriPermissionsForPackage(packageName, resolvedUserId,
+                true, false);
+
+        // Reset notification state
+        INotificationManager inm = NotificationManager.getService();
+        inm.clearData(packageName, appInfo.uid, uid == appInfo.uid);
+    }
+
+    // Clear its scheduled jobs
+    JobSchedulerInternal js = LocalServices.getService(JobSchedulerInternal.class);
+    js.cancelJobsForUid(appInfo.uid, "clear data");
+
+    // Clear its pending alarms
+    AlarmManagerInternal ami = LocalServices.getService(AlarmManagerInternal.class);
+    ami.removeAlarmsForUid(appInfo.uid);
+}
+```
+
+```java
+if (observer != null) {
+    try {
+        observer.onRemoveCompleted(packageName, succeeded);
+    } catch (RemoteException e) {
+        Log.i(TAG, "Observer no longer exists.");
+    }
+} //end if observer
+```
+
+把第一个boolean叫“清理完成结果”会误导；甚至把`true`说成“PMS一定接受了任务”也太强。`ActivityManagerService.java:4313-4344`中，`pm.clearApplicationUserData()`等调用的`RemoteException`被一个空catch吞掉，方法仍走到`return true`。方法尾部`4339-4344`的连续原文是：
+
+```java
+} catch (RemoteException e) {
+}
+} finally {
+    Binder.restoreCallingIdentity(callingId);
+}
+return true;
+```
+
+要分清三种情况：
+
+| 情况 | AMS同步boolean | observer意味着什么 |
+|---|---|---|
+| 包不存在且没有instant元数据，或无权访问instant包 | 先直接调用`observer.onRemoveCompleted(packageName, false)`，再返回`false`（`ActivityManagerService.java:4263-4274`） | 这是AMS拒绝时的立即失败回调，不是PMS Handler完成 |
+| 校验通过、PMS调用正常返回 | 最终返回`true` | PMS Handler异步清理并回调，不保证晚于AMS的boolean返回；AMS本地observer转发结果之前还会发`ACTION_PACKAGE_DATA_CLEARED` |
+| 校验通过，但调用PMS时发生`RemoteException` | 空catch后仍可能返回`true` | 请求不保证已排进PMS队列，也不保证后续有完成回调；此处`true`不能当作受理证明 |
+
+所以AMS的boolean只适合当作粗粒度的同步分支信号；正常异步路径的结果要看PMS observer，但第85节还会说明：即使observer报告成功，也不等于每个目录经独立验证都清理成功。再看`ActivityManagerService.java:4282-4310`，AMS本地observer没有先判断`succeeded`就发送`ACTION_PACKAGE_DATA_CLEARED`，所以看到这条广播也不能单独证明成功。第三段代码在PMS Handler投递的Runnable内执行，不保证发生在AMS方法返回后；图中的`par`刻意不规定这两条后续链谁先结束。权限或受保护包抛出的`SecurityException`则可能直接中断调用，不能硬套上述boolean三种情况。
 
 ## 82. AMS先强停并移除最近任务
 
@@ -477,7 +560,7 @@ ActivityManager API注释明确：安装包仍保留，OBB也不删除。之后�
 
 ## 85. 清数据不是跨AMS/PMS的原子事务
 
-AMS把PMS异步清理排队后，立即清URI、通知、jobs、alarms；若PMS后续磁盘处理失败，这些系统状态不会回滚。更深一层，PMS的`clearAppDataLIF()`捕获InstallerException只打印，而`clearApplicationUserDataLIF()`随后仍返回true，因此observer成功也不证明每个目录删除无误。
+正常情况下，AMS调用PMS排入异步清理后，继续清URI、通知、jobs、alarms；若PMS后续磁盘处理失败，这些系统状态不会回滚。若前面的PMS Binder调用就抛`RemoteException`，AMS会跳过同一个try块里尚未执行的清理语句却仍可能返回true，不能把正常路径的副作用套到该分支。更深一层，PMS的`clearAppDataLIF()`捕获InstallerException只打印，而`clearApplicationUserDataLIF()`随后仍返回true，因此observer成功也不证明每个目录删除无误。
 
 ## 86. Settings在clear-data失败时也先置两个cleared标志
 

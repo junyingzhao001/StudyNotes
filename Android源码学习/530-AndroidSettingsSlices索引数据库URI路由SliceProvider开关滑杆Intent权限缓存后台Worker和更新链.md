@@ -98,6 +98,8 @@ Registry包含Battery Fix、媒体输出、低存储、Dark Theme等许多内部
 
 ## 20. XML元数据变成SliceData的关键源码
 
+以下连续摘自 `SliceDataConverter.getSliceData()`。原文不仅保存标题与摘要，还保存图标、页面标题和不可用时的副标题；这些字段会影响 Slice 的后续构建，不能当作无关样板省掉。
+
 ```java
 final BasePreferenceController controller = SliceBuilderUtils
         .getPreferenceController(mContext, controllerClassName, key);
@@ -105,16 +107,27 @@ final BasePreferenceController controller = SliceBuilderUtils
 if (!controller.isSliceable() || !controller.isAvailable()) {
     continue;
 }
+final String title = bundle.getString(METADATA_TITLE);
+final String summary = bundle.getString(METADATA_SUMMARY);
+final int iconResId = bundle.getInt(METADATA_ICON);
+
+final int sliceType = controller.getSliceType();
+final String unavailableSliceSubtitle = bundle.getString(
+        METADATA_UNAVAILABLE_SLICE_SUBTITLE);
+final boolean isPublicSlice = controller.isPublicSlice();
 
 final SliceData xmlSlice = new SliceData.Builder()
         .setKey(key)
         .setUri(controller.getSliceUri())
         .setTitle(title)
         .setSummary(summary)
+        .setIcon(iconResId)
+        .setScreenTitle(screenTitle)
         .setPreferenceControllerClassName(controllerClassName)
         .setFragmentName(fragmentName)
-        .setSliceType(controller.getSliceType())
-        .setIsPublicSlice(controller.isPublicSlice())
+        .setSliceType(sliceType)
+        .setUnavailableSliceSubtitle(unavailableSliceSubtitle)
+        .setIsPublicSlice(isPublicSlice)
         .build();
 ```
 
@@ -202,7 +215,29 @@ SharedPreferences分别用`Build.FINGERPRINT`和`Locale.getDefault().toString()`
 
 ## 41. `apply()`与事务提交不是同一个完成点
 
-`setIndexedState()`在事务标记successful之前调用，并异步apply偏好。正常流程没有问题，但它不提供“数据库commit与偏好落盘原子成功”的保证。讲解时只能说设计意图是提交后视为已索引，不能说两个存储组成一个原子事务。
+`packages/apps/Settings/src/com/android/settings/slices/SlicesIndexer.java:72-85`的调用顺序是连续原文：
+
+```java
+database.beginTransaction();
+try {
+    mHelper.reconstruct(database);
+    List<SliceData> indexData = getSliceData();
+    insertSliceData(database, indexData);
+
+    mHelper.setIndexedState();
+
+    // TODO (b/71503044) Log indexing time.
+    Log.d(TAG,
+            "Indexing slices database took: " + (System.currentTimeMillis() - startTime));
+    database.setTransactionSuccessful();
+} finally {
+    database.endTransaction();
+}
+```
+
+`setIndexedState()`分别调用两个`SharedPreferences.apply()`，把当前fingerprint和locale标为已索引；`reconstruct()`也用`apply()`清理旧标志。SQLite的提交点却要等到`endTransaction()`。所以这里存在两个独立的存储完成点：`apply()`先改变本进程可读到的偏好值，磁盘写入异步；SQLite事务随后才提交。正常返回时两者指向同一代索引，但源码没有提供跨存储原子性。
+
+例如，假设两个已索引标志都已被`apply()`设置，而`endTransaction()`未能提交：数据库可能仍是事务前的旧内容，下一次`isSliceDataIndexed()`却可在本进程读到true，于是`indexSliceData()`提前返回。**这是由执行顺序推得的失败窗口，不是说每次索引都会失败或数据库一定被清空。** 只有确认SQLite提交成功，才能把数据库内容称为本轮索引已提交；偏好标志本身不构成提交证明。
 
 ## 42. Accessor每次查询前都会验证索引
 
@@ -303,6 +338,8 @@ Zen和Bluetooth不在Registry Map中，却由Provider、Pinned逻辑、Receiver�
 
 ## 61. 后台加载、缓存与通知的关键源码
 
+前一段摘自 `SettingsSliceProvider.onBindSlice()` 的缓存分支；后一段摘自 `loadSlice()` 尾部。它们处在不同方法，不能把第二段理解成 `onBindSlice()` 直接执行的下一行：缓存未命中时先返回空 stub，后台任务之后才写缓存并通知宿主重新绑定。
+
 ```java
 final SliceData cachedSliceData = mSliceWeakDataCache.get(sliceUri);
 if (cachedSliceData == null) {
@@ -310,14 +347,16 @@ if (cachedSliceData == null) {
     return getSliceStub(sliceUri);
 }
 
+// Remove the SliceData from the cache after it has been used to prevent a memory-leak.
 if (!getPinnedSlices().contains(sliceUri)) {
     mSliceWeakDataCache.remove(sliceUri);
 }
 return SliceBuilderUtils.buildSlice(getContext(), cachedSliceData);
+```
 
-// loadSlice(uri)的尾部：
+```java
 mSliceWeakDataCache.put(uri, sliceData);
-getContext().getContentResolver().notifyChange(uri, null);
+getContext().getContentResolver().notifyChange(uri, null /* content observer */);
 ```
 
 这里的`notifyChange`不携带新Slice；它只告诉观察者“该URI过期了”，宿主必须再bind，第二次才从缓存构建完整内容。
@@ -507,9 +546,10 @@ Receiver新建Accessor并调用`getSliceDataFromKey(key)`；这个查询不带au
 
 ## 102. Toggle写入与通知的关键源码
 
+以下是 `SliceBroadcastReceiver.handleToggleAction()` 在完成 key、类型、availability 校验之后的连续原文；如果校验失败或不可用，本段不会执行。
+
 ```java
-final TogglePreferenceController toggleController =
-        (TogglePreferenceController) controller;
+final TogglePreferenceController toggleController = (TogglePreferenceController) controller;
 toggleController.setChecked(isChecked);
 logSliceValueChange(context, key, isChecked ? 1 : 0);
 if (!controller.hasAsyncUpdate()) {

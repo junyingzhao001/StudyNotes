@@ -150,6 +150,8 @@ OPEN_TREE排除Recents以及不支持children的root；OPEN/GET_CONTENT排除EMP
 
 ## 31. DocumentsUI结果flags的真实源码
 
+以下连续摘自 `packages/apps/DocumentsUI/src/com/android/documentsui/picker/ActionHandler.java:429-448`。`ACTION_PICK_COPY_DESTINATION` 是 DocumentsUI 内部操作，不把read/write grant延伸给外部调用方；结果使用 `FragmentActivity.RESULT_OK` 并随后结束Activity。
+
 ```java
 if (mState.action == ACTION_GET_CONTENT) {
     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -158,12 +160,19 @@ if (mState.action == ACTION_GET_CONTENT) {
             | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+} else if (mState.action == ACTION_PICK_COPY_DESTINATION) {
+    // Picking a copy destination is only used internally by us, so we
+    // don't need to extend permissions to the caller.
+    intent.putExtra(Shared.EXTRA_STACK, (Parcelable) mState.stack);
+    intent.putExtra(FileOperationService.EXTRA_OPERATION_TYPE, mState.copyOperationSubType);
 } else {
     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
             | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
 }
-mActivity.setResult(Activity.RESULT_OK, intent, 0);
+
+mActivity.setResult(FragmentActivity.RESULT_OK, intent, 0);
+mActivity.finish();
 ```
 
 内部copy destination有独立分支，不向外延长权限。对公开action，系统在Activity result投递时读取data/ClipData与这些flags，把对应临时grant发给原调用应用；不是DocumentsUI把一个permission字符串写进URI。
@@ -215,13 +224,16 @@ sequenceDiagram
 
 ## 39. `takePersistableUriPermission()`源码入口
 
+以下为 `frameworks/base/core/java/android/content/ContentResolver.java:2847-2857` 公开方法的连续原文；`modeFlags` 受注解约束为 URI 访问模式，真正校验“是否曾提供可持久化授权”仍在系统服务中执行。
+
 ```java
-public void takePersistableUriPermission(Uri uri, int modeFlags) {
+public void takePersistableUriPermission(@NonNull Uri uri,
+        @Intent.AccessUriMode int modeFlags) {
     Objects.requireNonNull(uri, "uri");
     try {
         UriGrantsManager.getService().takePersistableUriPermission(
-                ContentProvider.getUriWithoutUserId(uri), modeFlags,
-                null, resolveUserId(uri));
+                ContentProvider.getUriWithoutUserId(uri), modeFlags, /* toPackage= */ null,
+                resolveUserId(uri));
     } catch (RemoteException e) {
         throw e.rethrowFromSystemServer();
     }
@@ -256,7 +268,13 @@ UriPermission把read/write作为bit保存。应用可只take read，稍后在仍
 
 ## 46. UriPermission内部有四类模式账
 
-`ownedModeFlags`绑定Activity/服务等permission owner，`globalModeFlags`是非owner临时grant，`persistableModeFlags`表示被允许持久化的最大范围，`persistedModeFlags`表示应用实际take的范围；最终`modeFlags`是前三类有效访问来源的并集。PERSISTABLE本身不是read/write权限。
+`ownedModeFlags`绑定Activity/服务等permission owner，`globalModeFlags`是非owner临时grant，`persistableModeFlags`表示**将来允许take的范围**，`persistedModeFlags`表示应用**已经take**的范围。容易看错的是最后一步：r48真正用于当前权限判断的`modeFlags`只合并`owned | global | persisted`，**不直接合并persistable offer**。`frameworks/base/services/core/java/com/android/server/uri/UriPermission.java:100`的原文是：
+
+```java
+modeFlags = ownedModeFlags | globalModeFlags | persistedModeFlags;
+```
+
+手算一个抽象状态：`owned=READ`、`global=0`、`persistable=READ|WRITE`、`persisted=0`，当前有效的只有READ，不会因为“允许以后take WRITE”就立刻拥有WRITE。若成功take了WRITE，`persisted`才包含WRITE，合并结果才有WRITE。`PERSISTABLE`既不是可直接读写的位，也不是“已经take”的同义词。类上方注释把四类都列为`modeFlags`的可能组成，但以这里实际赋值语句为准；区分“可供持久化的上限”和“当前有效权限”是理解这段实现的关键。
 
 ## 47. Android 11每个UID最多保留512个持久grant
 
@@ -317,12 +335,16 @@ flowchart TD
 
 ## 58. DocumentsProvider的tree校验源码
 
+以下连续摘自 `DocumentsProvider.enforceTree()`。根对象本身可通过；子对象必须由provider自己的 `isChildDocument()` 证明是真后代，而不是只凭URI字符串前缀。
+
 ```java
-private void enforceTree(Uri documentUri) {
+private void enforceTree(@Nullable Uri documentUri) {
     if (documentUri != null && isTreeUri(documentUri)) {
         final String parent = getTreeDocumentId(documentUri);
         final String child = getDocumentId(documentUri);
-        if (Objects.equals(parent, child)) return;
+        if (Objects.equals(parent, child)) {
+            return;
+        }
         if (!isChildDocument(parent, child)) {
             throw new SecurityException(
                     "Document " + child + " is not a descendant of " + parent);
@@ -574,7 +596,7 @@ cd /Users/ninebot/androidSource && sed -n '190,245p' frameworks/base/core/java/a
 cd /Users/ninebot/androidSource && sed -n '2835,2935p' frameworks/base/core/java/android/content/ContentResolver.java && sed -n '340,445p' frameworks/base/services/core/java/com/android/server/uri/UriGrantsManagerService.java && sed -n '100,195p' frameworks/base/services/core/java/com/android/server/uri/UriPermission.java
 ```
 
-手算临时read、persistable read/write offer、只take read、再release read四个状态；找到512上限和重复take时间更新为何不一定单独触发XML写入。
+手算临时read、persistable read/write offer、只take read、再release read四个状态，逐步写出`owned/global/persistable/persisted/modeFlags`五列；注意release只撤掉已take的部分，若临时read仍有效，当前read不一定立即消失。再找到512上限和重复take时间更新为何不一定单独触发XML写入。
 
 ## 115. macOS只读练习四：核对Android 11目录限制
 
@@ -586,7 +608,7 @@ cd /Users/ninebot/androidSource && sed -n '145,190p' packages/apps/DocumentsUI/s
 
 ## 116. 四个练习应得到的答案
 
-练习一应得出GET_CONTENT是临时导入而OPEN/CREATE/TREE可offer持久化；练习二应看到prefix URI授权后仍需provider真实后代验证；练习三应把persistableMode与persistedMode拆开并发现512项裁剪；练习四应写出“target R compat + 目录flag + UI禁选”和“provider枚举隐藏”两套机制，以及USB root的r48例外。
+练习一应得出GET_CONTENT是临时导入而OPEN/CREATE/TREE可offer持久化；练习二应看到prefix URI授权后仍需provider真实后代验证；练习三应把persistable offer与已take的persisted mode拆开，按`owned | global | persisted`计算当前有效mode，再发现512项裁剪；练习四应写出“target R compat + 目录flag + UI禁选”和“provider枚举隐藏”两套机制，以及USB root的r48例外。
 
 ## 117. 十四个常见误解速查
 
@@ -598,7 +620,7 @@ SAF不是文件路径API；DocumentsUI不是storage backend；root URI不是用�
 
 ## 119. 复读后专门修正的难点
 
-第一，修正“结果带PERSISTABLE就已经永久”为必须显式take；第二，区分persistable offer与实际persisted bits；第三，补出GET_CONTENT只返回read且可转发普通应用，不能当OPEN_DOCUMENT替代；第四，修正“tree URI字符串前缀足够”为还需isChildDocument；第五，限定document ID durable但rename/move可返回新ID；第六，区分write grant与SUPPORTS_WRITE；第七，修正“所有storage root都禁止”为USB root例外；第八，区分root/Download/Android的block与data/obb/sandbox的hide；第九，不把新选择UI限制写成所有历史grant必然已撤；第十，记录重复take时间在r48可能只更新内存、不单独安排XML写入；第十一，说明FileNotFound query可返回null；第十二，确认Recents实际带SUPPORTS_SEARCH而邻近assert漏项；第十三，纠正`buildFile()`的visible参数在r48未被使用，不能按变量名虚构双路径切换；第十四，强调本地文件操作与MediaStore扫描不是共同事务。
+第一，修正“结果带PERSISTABLE就已经永久”为必须显式take；第二，区分persistable offer与实际persisted bits，并纠正“offer直接算入当前modeFlags”：r48只合并owned、global、persisted三类；第三，补出GET_CONTENT只返回read且可转发普通应用，不能当OPEN_DOCUMENT替代；第四，修正“tree URI字符串前缀足够”为还需isChildDocument；第五，限定document ID durable但rename/move可返回新ID；第六，区分write grant与SUPPORTS_WRITE；第七，修正“所有storage root都禁止”为USB root例外；第八，区分root/Download/Android的block与data/obb/sandbox的hide；第九，不把新选择UI限制写成所有历史grant必然已撤；第十，记录重复take时间在r48可能只更新内存、不单独安排XML写入；第十一，说明FileNotFound query可返回null；第十二，确认Recents实际带SUPPORTS_SEARCH而邻近assert漏项；第十三，纠正`buildFile()`的visible参数在r48未被使用，不能按变量名虚构双路径切换；第十四，强调本地文件操作与MediaStore扫描不是共同事务。
 
 ## 120. 本章小结与下一章入口
 

@@ -143,28 +143,59 @@ Service只建立Session对象、放入`mSessions`、异步写XML并发出created
 
 ## 32. 第一段关键源码：受控写入与预分配
 
+下面是 `frameworks/base/services/core/java/com/android/server/pm/PackageInstallerSession.java:967-1013` 中 `doWriteInternal()` 的**开头连续摘录**，方法还会继续处理 reverse mode、可撤销FD、FileBridge和异常清理，代码框没有假装闭合整个方法。先在锁内登记一个传输端，才在锁外打开/预分配stage文件；因此随后封印会话时可发现未关闭的写入端。
+
 ```java
 private ParcelFileDescriptor doWriteInternal(String name, long offsetBytes, long lengthBytes,
         ParcelFileDescriptor incomingFd) throws IOException {
-    if (!FileUtils.isValidExtFilename(name)) {
-        throw new IllegalArgumentException("Invalid name: " + name);
+    // Quick sanity check of state, and allocate a pipe for ourselves. We
+    // then do heavy disk allocation outside the lock, but this open pipe
+    // will block any attempted install transitions.
+    final RevocableFileDescriptor fd;
+    final FileBridge bridge;
+    synchronized (mLock) {
+        if (PackageInstaller.ENABLE_REVOCABLE_FD) {
+            fd = new RevocableFileDescriptor();
+            bridge = null;
+            mFds.add(fd);
+        } else {
+            fd = null;
+            bridge = new FileBridge();
+            mBridges.add(bridge);
+        }
     }
-    final File target = new File(stageDir, name);
-    ParcelFileDescriptor targetPfd = openTargetInternal(target.getAbsolutePath(),
-            O_CREAT | O_WRONLY, 0644);
-    if (stageDir != null && lengthBytes > 0) {
-        mContext.getSystemService(StorageManager.class).allocateBytes(
-                targetPfd.getFileDescriptor(), lengthBytes,
-                PackageHelper.translateAllocateFlags(params.installFlags));
-    }
-    if (offsetBytes > 0) {
-        Os.lseek(targetPfd.getFileDescriptor(), offsetBytes, OsConstants.SEEK_SET);
-    }
-    // 后续返回可撤销FD，或启动FileBridge把客户端socket接到这个目标FD。
-}
+
+    try {
+        // Use installer provided name for now; we always rename later
+        if (!FileUtils.isValidExtFilename(name)) {
+            throw new IllegalArgumentException("Invalid name: " + name);
+        }
+        final File target;
+        final long identity = Binder.clearCallingIdentity();
+        try {
+            target = new File(stageDir, name);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+
+        ParcelFileDescriptor targetPfd = openTargetInternal(target.getAbsolutePath(),
+                O_CREAT | O_WRONLY, 0644);
+        Os.chmod(target.getAbsolutePath(), 0644);
+
+        // If caller specified a total length, allocate it for them. Free up
+        // cache space to grow, if needed.
+        if (stageDir != null && lengthBytes > 0) {
+            mContext.getSystemService(StorageManager.class).allocateBytes(
+                    targetPfd.getFileDescriptor(), lengthBytes,
+                    PackageHelper.translateAllocateFlags(params.installFlags));
+        }
+
+        if (offsetBytes > 0) {
+            Os.lseek(targetPfd.getFileDescriptor(), offsetBytes, OsConstants.SEEK_SET);
+        }
 ```
 
-摘录来自`PackageInstallerSession.doWriteInternal()`，省略异常清理和reverse mode。重点是：系统打开真实stage文件，客户端拿到的是受控传输端；正长度用于预分配，并不是写入完成证明。
+这里的 `mFds/mBridges` 登记、文件名检查、临时清除/恢复 Binder 身份、`openTargetInternal()`、`chmod`、预分配和偏移定位都是原方法中的实际步骤。`lengthBytes > 0` 只请求预分配空间，不证明这些字节已经由客户端写入；这段之后才决定把可撤销FD还是FileBridge端交给客户端。
 
 ## 33. Revocable FD与FileBridge是兼容分支
 
@@ -242,34 +273,70 @@ stateDiagram-v2
 
 ## 48. 第二段关键源码：seal、validate、commit分层
 
+下面两段分别是同一文件 `frameworks/base/services/core/java/com/android/server/pm/PackageInstallerSession.java:1430-1454` 的 `streamValidateAndCommit()` 和 `1559-1588` 的 `streamAndValidateLocked()`，**不是相邻方法**。前者在持锁状态下调用后者；后者负责准备DataLoader、验证APK/APEX并检查staged会话冲突，遇到异常会走 `onSessionVerificationFailure()`，不能省成一个无异常分支的短方法。
+
 ```java
 private boolean streamValidateAndCommit() throws PackageManagerException {
+    // TODO(patb): since the work done here for a parent session in a multi-package install is
+    //             mostly superficial, consider splitting this method for the parent and
+    //             single / child sessions.
     synchronized (mLock) {
-        if (mCommitted) return true;
-        if (!streamAndValidateLocked()) return false;
+        if (mCommitted) {
+            return true;
+        }
 
+        if (!streamAndValidateLocked()) {
+            return false;
+        }
+
+        // Client staging is fully done at this point
         mClientProgress = 1f;
         computeProgressLocked(true);
-        mActiveCount.incrementAndGet();
-        mCommitted = true;
-    }
-    return true;
-}
 
-private boolean streamAndValidateLocked() throws PackageManagerException {
-    if (!params.isMultiPackage) {
-        if (!prepareDataLoaderLocked()) return false;
-        if (isApexInstallation()) validateApexInstallLocked();
-        else validateApkInstallLocked();
-    }
-    if (params.isStaged) {
-        mStagingManager.checkNonOverlappingWithStagedSessions(this);
+        // This ongoing commit should keep session active, even though client
+        // will probably close their end.
+        mActiveCount.incrementAndGet();
+
+        mCommitted = true;
     }
     return true;
 }
 ```
 
-这段最能说明顺序：sealed发生在前，文件准备/解析通过后才设置`mCommitted=true`；DataLoader未就绪返回false不是终态失败，Handler不会发`MSG_INSTALL`。
+```java
+@GuardedBy("mLock")
+private boolean streamAndValidateLocked() throws PackageManagerException {
+    try {
+        // Read transfers from the original owner stay open, but as the session's data cannot
+        // be modified anymore, there is no leak of information. For staged sessions, further
+        // validation is performed by the staging manager.
+        if (!params.isMultiPackage) {
+            if (!prepareDataLoaderLocked()) {
+                return false;
+            }
+
+            if (isApexInstallation()) {
+                validateApexInstallLocked();
+            } else {
+                validateApkInstallLocked();
+            }
+        }
+
+        if (params.isStaged) {
+            mStagingManager.checkNonOverlappingWithStagedSessions(this);
+        }
+        return true;
+    } catch (PackageManagerException e) {
+        throw onSessionVerificationFailure(e);
+    } catch (Throwable e) {
+        // Convert all exceptions into package manager exceptions as only those are handled
+        // in the code above.
+        throw onSessionVerificationFailure(new PackageManagerException(e));
+    }
+}
+```
+
+这两段最能说明顺序：sealed发生在前，文件准备/解析通过后才设置`mCommitted=true`；DataLoader未就绪返回false是等待后续重试，不是终态失败，Handler此时不会发`MSG_INSTALL`。真正校验失败则进入 `onSessionVerificationFailure()` 销毁/结束会话；`mCommitted=true` 也不等于PMS安装已完成。
 
 ## 49. multi-package会把所有child都走一遍
 
@@ -455,7 +522,9 @@ OriginInfo已经是staged file，downstream不必把不可信外部URI再防御�
 
 `commitPackagesLocked()`在`mLock`下处理旧包替换、提交scan结果、更新Settings、用户安装状态、sequence number和instant installer。源码要求所有可预测错误在此前排除，但注释也承认Commit仍可能因不可避免的I/O等失败。
 
-## 95. 第三段关键源码：四阶段安装事务
+## 95. 四阶段安装事务：伪代码提纲与真实提交点
+
+下面是按`frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java`的`installPackagesLI()`重排的**教学伪代码**，不是逐字源码。真实实现还处理prepare/scan/reconcile异常、乐观appId分配、共享库和post-commit步骤；不要把下面短块拿来搜索或编译。
 
 ```java
 private void installPackagesLI(List<InstallRequest> requests) {
@@ -477,7 +546,16 @@ private void installPackagesLI(List<InstallRequest> requests) {
 }
 ```
 
-摘录按原方法压缩，只保留阶段骨架。单包也使用同一列表管线；“atomic”是整组在Commit前共同验证、共同提交的系统语义，不应误写成一条SQLite事务或断电下绝无中间状态。
+真正进入commit时，源码中的连续语句是：
+
+```java
+commitRequest = new CommitRequest(reconciledPackages,
+        mUserManager.getUserIds());
+commitPackagesLocked(commitRequest);
+success = true;
+```
+
+单包也使用同一列表管线；“atomic”是整组在Commit前共同验证、共同提交的系统语义，不应误写成一条SQLite事务或断电下绝无中间状态。`executePostCommitSteps(commitRequest)`还在锁外继续执行，commit点不等于所有后续工作完成。
 
 ## 96. 失败清理会撤销乐观分配
 
@@ -485,7 +563,20 @@ private void installPackagesLI(List<InstallRequest> requests) {
 
 ## 97. post-install不只发一个回调
 
-成功后还要处理dex优化后续、权限、Settings落盘、旧代码清理、package added/replaced广播、备份恢复等；`restoreAndPostInstall()`为这些工作分配token。observer终态位于完整PMS后处理链，而非刚commitPackagesLocked返回就必然已经全部广播完成。
+成功后还要处理dex优化后续、权限、Settings落盘、旧代码清理、package added/replaced广播、备份恢复等；`restoreAndPostInstall()`为这些工作分配token。但要把**广播任务已提交**与**接收方已处理**分开：`handlePackagePostInstall()`中调用的`sendPackageBroadcast()`只是把发送工作`post`到PMS的`mHandler`，并不等待AMS或各接收方完成。典型非延迟路径里，当前`POST_INSTALL` Handler消息随后直接调用observer；同一Handler上的广播Runnable只能在这条消息结束后再运行，故安装结果回调可能比广播真正发给AMS还早，更不能把回调当作全部接收方已处理的ACK。
+
+另有特殊分支：成功的更新安装且设置了`INSTALL_DONT_KILL_APP`时，observer被排成约500ms后的延迟消息；同Handler先前排的广播任务可能先执行，但这仍不保证广播接收方已处理完。`PackageManagerService.java:2369-2374`的连续源码写明分流条件：
+
+```java
+final boolean deferInstallObserver = succeeded && update && !killApp;
+if (deferInstallObserver) {
+    scheduleDeferredNoKillInstallObserver(res, installObserver);
+} else {
+    notifyInstallObserver(res, installObserver);
+}
+```
+
+因此“PMS已提交包状态”“PMS已安排广播”“installer收到终态”和“其他进程已观察到广播”是不同完成点；调试安装后立刻查询/启动的竞态时应分别定位。
 
 ## 98. Session observer负责把PMS结果翻回会话
 
@@ -548,6 +639,8 @@ sequenceDiagram
     participant U as PackageInstaller UI
     participant P as PMS
     participant V as Integrity/Verifier/Rollback
+    participant A as AMS
+    participant R as BroadcastReceiver
     I->>S: commit(IntentSender)
     S->>S: close-check → seal → validate
     alt 需要用户确认
@@ -559,9 +652,22 @@ sequenceDiagram
     P->>V: verification requests
     V-->>P: allow / reject / timeout
     P->>P: Prepare → Scan → Reconcile → Commit
-    P-->>S: observer.onPackageInstalled
-    S-->>I: public status + legacy status + message
-    S-->>I: SessionCallback.onFinished
+    P->>P: POST_INSTALL与可能的备份恢复
+    P->>P: sendPackageBroadcast仅排Handler任务
+    par 安装结果通道
+        alt 成功更新且不杀进程
+            P->>P: observer延迟消息（约500ms）
+            P-->>S: 延迟后onPackageInstalled
+        else 通常路径
+            P-->>S: 当前Handler消息内onPackageInstalled
+        end
+        S-->>I: public status + legacy status + message
+        S-->>I: SessionCallback.onFinished
+    and 广播通道
+        P->>A: Handler后续向AMS发送广播
+        A-->>R: 异步投递给接收方
+    end
+    Note over I,R: 收到安装结果不证明接收方已处理广播
 ```
 
 ## 112. macOS只读练习一：从公开API追到Binder入口
@@ -617,9 +723,11 @@ rg -n "sendOnPackageInstalled|EXTRA_LEGACY_STATUS|onSessionFinished" \
   frameworks/base/services/core/java/com/android/server/pm/PackageInstallerSession.java
 rg -n "updatedMillis =|requiredInstalledVersionCode|forceQueryableOverride|rollbackDataPolicy" \
   frameworks/base/services/core/java/com/android/server/pm/PackageInstallerSession.java
+rg -n -C 5 'case POST_INSTALL|sendPackageBroadcast\(|deferInstallObserver|scheduleDeferredNoKillInstallObserver' \
+  frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java
 ```
 
-预期：确认pending只是中间回调、UI用特权API续跑、终态同时含公开/legacy状态；最后一组检索可直接观察r48的`updatedMillis`未回填与部分params未写XML。
+预期：确认pending只是中间回调、UI用特权API续跑、终态同时含公开/legacy状态；最后一组检索可观察r48的`updatedMillis`未回填与部分params未写XML。再比较`sendPackageBroadcast()`的Handler投递与普通/延迟observer分支，说明为什么结果回调不等于接收方广播完成。
 
 ## 116. 常见故障定位矩阵
 
@@ -635,7 +743,7 @@ rg -n "updatedMillis =|requiredInstalledVersionCode|forceQueryableOverride|rollb
 
 ## 119. 生成后复读修正记录
 
-第二遍按源码重新核对后，已把容易误讲的“commit立即安装”“create即建stage”“openWrite会截断”“用户确认发生在APK解析前”“staged success代表已应用”“multi-package等于磁盘数据库事务”“重启逐字段恢复params”全部改正。还补出`.dm`并非addedApk解析项、active session两种含义、确认等待时主动减活动引用、inherit时`isSplitRequired`只数本次staged集合、Incremental+V4仅跳过一类前置验证、非staged三天清理只在启动读取、`updatedMillis`读取未使用、部分params未持久化，以及transfer隐藏参数判断的r48反向组合；四组只读命令已实际执行验证。
+第二遍按源码重新核对后，已把容易误讲的“commit立即安装”“create即建stage”“openWrite会截断”“用户确认发生在APK解析前”“staged success代表已应用”“multi-package等于磁盘数据库事务”“重启逐字段恢复params”全部改正。还补出`.dm`并非addedApk解析项、active session两种含义、确认等待时主动减活动引用、inherit时`isSplitRequired`只数本次staged集合、Incremental+V4仅跳过一类前置验证、非staged三天清理只在启动读取、`updatedMillis`读取未使用、部分params未持久化，以及transfer隐藏参数判断的r48反向组合；二次复核再区分PMS提交广播任务、普通/延迟observer和接收方真正处理广播的时点。四组练习命令均只读。
 
 ## 120. 本章小结与下一章入口
 

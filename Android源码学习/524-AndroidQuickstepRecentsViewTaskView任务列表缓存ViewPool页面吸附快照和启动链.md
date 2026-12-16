@@ -85,22 +85,25 @@ flowchart TD
 
 每次任务栈变化、Recent列表变化、任务移除、进入/退出画中画都会使`mChangeId++`。同一版本内的多次`getTasks()`会拿到相同ID；它表达“系统列表版本”，而不是每个调用独占一个编号。
 
+下面是 `RecentTasksList.getTasks()` 的缓存命中分支原文摘录，**不是完整方法**。特别注意回调允许为 null，只有非空时才复制并投递；未命中分支另走 `UI_HELPER_EXECUTOR`。
+
 ```java
-public synchronized int getTasks(boolean loadKeysOnly,
-        Consumer<ArrayList<Task>> callback) {
-    final int requestLoadId = mChangeId;
-    if (mResultsUi.isValidForRequest(requestLoadId, loadKeysOnly)) {
+if (mResultsUi.isValidForRequest(requestLoadId, loadKeysOnly)) {
+    // The list is up to date, send the callback on the next frame,
+    // so that requestID can be returned first.
+    if (callback != null) {
+        // Copy synchronously as the changeId might change by next frame
         ArrayList<Task> result = copyOf(mResultsUi);
         mMainThreadExecutor.post(() -> callback.accept(result));
-        return requestLoadId;
     }
-    // 未命中时转后台加载……
+
+    return requestLoadId;
 }
 ```
 
 ## 18. UI缓存命中也不立即回调
 
-命中`mResultsUi`时会先同步复制列表，再把callback `post`到下一帧。这样调用者一定能先拿到返回的changeId并保存到`mTaskListChangeId`，随后才处理列表回调，避免同步回调抢跑。
+命中`mResultsUi`且传入非空callback时，会先同步复制列表，再把callback投到主线程后续消息中。源码注释说“next frame”，但这里调用的是`post`，不应承诺严格的下一次VSync；关键保证是本次`getTasks()`先返回changeId，回调随后执行，避免同步回调抢跑。callback为null时不复制、不投递。
 
 ## 19. 未命中时的后台链
 
@@ -170,14 +173,36 @@ RecentsView创建`ViewPool<>(context, this, R.layout.task, 20, 10)`：最多保�
 
 `loadVisibleTaskData()`找离屏幕中心最近的页，以它为中心向前后各扩2个child index，即最多五页的预取窗口。这样手指刚滑到相邻页时图片大概率已经就绪，代价是比真正可见区域多保留少量数据。
 
+下面是 `RecentsView.loadVisibleTaskData()` 中计算窗口及更新任务 View 的连续原文。它不是对窗口内每个任务都无条件调用回调：当前正参与动画的临时运行任务会跳过；其余任务也只在可见性跨界时通知。
+
 ```java
 int centerPageIndex = getPageNearestToCenterOfScreen();
+int numChildren = getChildCount();
 int lower = Math.max(0, centerPageIndex - 2);
-int upper = Math.min(centerPageIndex + 2, getChildCount() - 1);
+int upper = Math.min(centerPageIndex + 2, numChildren - 1);
 
-boolean visible = lower <= indexOfChild(taskView)
-        && indexOfChild(taskView) <= upper;
-taskView.onTaskListVisibilityChanged(visible);
+// Update the task data for the in/visible children
+for (int i = 0; i < getTaskViewCount(); i++) {
+    TaskView taskView = getTaskViewAt(i);
+    Task task = taskView.getTask();
+    int index = indexOfChild(taskView);
+    boolean visible = lower <= index && index <= upper;
+    if (visible) {
+        if (task == mTmpRunningTask) {
+            // Skip loading if this is the task that we are animating into
+            continue;
+        }
+        if (!mHasVisibleTaskData.get(task.key.id)) {
+            taskView.onTaskListVisibilityChanged(true /* visible */);
+        }
+        mHasVisibleTaskData.put(task.key.id, visible);
+    } else {
+        if (mHasVisibleTaskData.get(task.key.id)) {
+            taskView.onTaskListVisibilityChanged(false /* visible */);
+        }
+        mHasVisibleTaskData.delete(task.key.id);
+    }
+}
 ```
 
 ## 36. 为什么上下界按child index算
@@ -479,7 +504,12 @@ try {
 }
 final boolean finalResult = result;
 if (resultCallback != null) {
-    resultCallbackHandler.post(() -> resultCallback.accept(finalResult));
+    resultCallbackHandler.post(new Runnable() {
+        @Override
+        public void run() {
+            resultCallback.accept(finalResult);
+        }
+    });
 }
 ```
 

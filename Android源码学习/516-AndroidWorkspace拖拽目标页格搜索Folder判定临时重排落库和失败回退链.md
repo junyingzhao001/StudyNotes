@@ -284,15 +284,47 @@ commitTempPlacement专门null check，跳过其ItemInfo/DB更新，但occupancy�
 
 ## 64. 关键源码：临时转正式再逐项写
 
+以下逐字摘自`packages/apps/Launcher3/src/com/android/launcher3/CellLayout.java`的`commitTempPlacement()`，保留null ItemInfo保护和逐项写库条件：
+
 ```java
-mTmpOccupied.copyTo(mOccupied);
-for (int i = 0; i < childCount; i++) {
-    View child = mShortcutsAndWidgets.getChildAt(i);
-    LayoutParams lp = (LayoutParams) child.getLayoutParams();
-    ItemInfo info = (ItemInfo) child.getTag();
-    // 比较后同步 tmp → 正式坐标，变化项调用 modifyItemInDatabase()
+private void commitTempPlacement() {
+    mTmpOccupied.copyTo(mOccupied);
+
+    int screenId = Launcher.cast(mActivity).getWorkspace().getIdForScreen(this);
+    int container = Favorites.CONTAINER_DESKTOP;
+
+    if (mContainerType == HOTSEAT) {
+        screenId = -1;
+        container = Favorites.CONTAINER_HOTSEAT;
+    }
+
+    int childCount = mShortcutsAndWidgets.getChildCount();
+    for (int i = 0; i < childCount; i++) {
+        View child = mShortcutsAndWidgets.getChildAt(i);
+        LayoutParams lp = (LayoutParams) child.getLayoutParams();
+        ItemInfo info = (ItemInfo) child.getTag();
+        // We do a null check here because the item info can be null in the case of the
+        // AllApps button in the hotseat.
+        if (info != null) {
+            final boolean requiresDbUpdate = (info.cellX != lp.tmpCellX
+                    || info.cellY != lp.tmpCellY || info.spanX != lp.cellHSpan
+                    || info.spanY != lp.cellVSpan);
+
+            info.cellX = lp.cellX = lp.tmpCellX;
+            info.cellY = lp.cellY = lp.tmpCellY;
+            info.spanX = lp.cellHSpan;
+            info.spanY = lp.cellVSpan;
+
+            if (requiresDbUpdate) {
+                Launcher.cast(mActivity).getModelWriter().modifyItemInDatabase(info, container,
+                        screenId, info.cellX, info.cellY, info.spanX, info.spanY);
+            }
+        }
+    }
 }
 ```
+
+要特别注意两个边界：Hotseat使用独立container与`screenId=-1`，无ItemInfo的AllApps按钮不会触发数据库修改。旧简写略过这两点，容易把循环理解成“每个child必写库”。
 
 ## 65. 内部onDrop先给Folder优先权
 

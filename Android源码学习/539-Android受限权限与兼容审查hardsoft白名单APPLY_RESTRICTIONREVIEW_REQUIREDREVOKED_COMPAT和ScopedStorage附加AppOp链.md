@@ -151,6 +151,8 @@ PMS先记录旧grant集合，更新来源位，再调用`restorePermissionState(
 
 ## 33. grant入口的hard/soft双门源码
 
+下面两段连续摘自`frameworks/base/services/core/java/com/android/server/pm/permission/PermissionManagerService.java:1484-1497`，共同位于`grantRuntimePermissionInternal()`；展示时去掉了方法体公共缩进：
+
 ```java
 if (bp.isHardRestricted()
         && (flags & PackageManager.FLAGS_PERMISSION_RESTRICTION_ANY_EXEMPT) == 0) {
@@ -264,7 +266,7 @@ Continue确认各组、持久化并清全部Review flags，然后执行原Intent
 
 ## 57. Review确认还会清隐藏项的Review位
 
-组循环只能处理可显示平台group；Fragment最后对`pkg.requestedPermissions`逐项调用`updatePermissionFlags(...REVIEW_REQUIRED, 0)`，并捕获无效permission异常：
+组循环只能处理可显示平台group；Fragment最后对`pkg.requestedPermissions`逐项调用`updatePermissionFlags(...REVIEW_REQUIRED, 0)`，并捕获无效permission异常。下面是`packages/apps/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/ReviewPermissionsFragment.java:233-245`的连续原文（去掉公共缩进）：
 
 ```java
 PackageManager pm = getContext().getPackageManager();
@@ -388,6 +390,8 @@ AppOps表中该op没有对应permission，普通permission→op映射不会自�
 
 ## 78. soft storage策略关键源码
 
+下段来自**system_server版本**`frameworks/base/services/core/java/com/android/server/policy/SoftRestrictedPermissionPolicy.java:169-198`中`forPermission()`返回的匿名策略对象，并非PermissionController包里的同名类。为了聚焦判定式，省略了方法之间解释条件的源码注释，因而它是**按原顺序摘录**，不是完整连续原文。`mayGrantPermission()` 与额外的 `OP_LEGACY_STORAGE` 是否允许是两道不同的门。
+
 ```java
 @Override
 public boolean mayGrantPermission() {
@@ -447,11 +451,37 @@ helper遍历`getPackagesForUid()`，任一包ApplicationInfo声明requestLegacy�
 
 ## 87. StorageManager怎样消费LEGACY_STORAGE
 
-`StorageManagerService.getMountMode()`先检查普通READ/WRITE permission+AppOp，再看LEGACY_STORAGE：legacy+write得到`MOUNT_EXTERNAL_WRITE`，legacy+read得到READ，否则DEFAULT；`getExternalStorageMountMode()`在isolated-storage路径直接采用这套计算。FUSE路径还缓存哪些UID有legacy并在op变化时更新视图。extra op不是装饰性统计位，而会影响进程能看到的文件命名空间。
+`StorageManagerService.getMountMode()`委托`getMountModeInternal()`，并不是一进来就看READ/WRITE与LEGACY_STORAGE。按`StorageManagerService.java:4251-4351`，从上到下遇到满足条件的分支便返回：
+
+| 优先级 | 条件（摘要） | 返回的mount mode |
+| --- | --- | --- |
+| 1 | isolated UID、UID无包、instant app | `MOUNT_EXTERNAL_NONE` |
+| 2 | FUSE开启，且是ExternalStorageService、Downloads/ExternalStorageProvider，或具MTP权限的平台签名进程 | 第一类`PASS_THROUGH`，后两类`ANDROID_WRITABLE` |
+| 3 | `WRITE_MEDIA_STORAGE`与有效普通WRITE权限/AppOp同时成立 | `MOUNT_EXTERNAL_FULL` |
+| 4 | `INSTALL_PACKAGES`或共享UID任一包的安装AppOp允许，并有有效普通WRITE | `MOUNT_EXTERNAL_INSTALLER` |
+| 5 | LEGACY_STORAGE允许且有有效普通WRITE；否则LEGACY_STORAGE允许且有有效普通READ | 分别`MOUNT_EXTERNAL_WRITE`或`MOUNT_EXTERNAL_READ` |
+| 6 | 以上均不满足 | `MOUNT_EXTERNAL_DEFAULT` |
+
+下面是决策树**末尾**的连续源码，来自`frameworks/base/services/core/java/com/android/server/StorageManagerService.java:4342-4351`；它只在前面更高优先级分支都没有返回时才运行：
+
+```java
+boolean hasLegacy = mIAppOpsService.checkOperation(OP_LEGACY_STORAGE,
+        uid, packageName) == MODE_ALLOWED;
+
+if (hasLegacy && hasWrite) {
+    return Zygote.MOUNT_EXTERNAL_WRITE;
+} else if (hasLegacy && hasRead) {
+    return Zygote.MOUNT_EXTERNAL_READ;
+} else {
+    return Zygote.MOUNT_EXTERNAL_DEFAULT;
+}
+```
+
+这里“有效普通READ/WRITE”不是单看grant bit，而是`StorageManager.checkPermissionAndCheckOp()`的结果。表中第5行才是本章extra op参与的分支；第3—4行可先返回更高模式，所以`LEGACY_STORAGE`不是整棵决策树的唯一上层门。`getExternalStorageMountMode()`在`ENABLE_ISOLATED_STORAGE`路径直接采用这套计算，否则走注册的mount policy最小值；FUSE路径还缓存哪些UID有legacy并在op变化时更新视图。extra op不是装饰性统计位，而会影响进程能看到的文件命名空间。
 
 ## 88. 普通READ/WRITE op仍是第一道门
 
-即使LEGACY_STORAGE allowed，没有READ/WRITE runtime permission及其AppOp也不能凭空获得挂载访问。StorageManager代码明确组合检查；“legacy op allowed=全盘访问”少算了普通权限、mount policy、MediaProvider与SELinux/FUSE等后续层。
+即使LEGACY_STORAGE allowed，没有READ/WRITE runtime permission及其AppOp也不能凭空升到旧式`READ/WRITE`宽挂载；常规分支会落到`MOUNT_EXTERNAL_DEFAULT`，**不是一律`NONE`**，而特殊系统身份还可能在此前返回其他模式。StorageManager代码明确组合检查；“legacy op allowed=全盘访问”少算了普通权限、mount policy、MediaProvider与SELinux/FUSE等后续层。
 
 ## 89. FUSE与旧挂载实现的响应方式不同
 
@@ -606,15 +636,15 @@ sed -n '80,270p' packages/apps/PermissionController/src/com/android/permissionco
 ```bash
 sed -n '100,245p' frameworks/base/services/core/java/com/android/server/policy/SoftRestrictedPermissionPolicy.java
 sed -n '635,825p' frameworks/base/services/core/java/com/android/server/policy/PermissionPolicyService.java
-sed -n '4310,4365p' frameworks/base/services/core/java/com/android/server/StorageManagerService.java
+sed -n '4251,4355p' frameworks/base/services/core/java/com/android/server/StorageManagerService.java
 sed -n '4640,4810p' frameworks/base/services/core/java/com/android/server/StorageManagerService.java
 ```
 
-为P/Q/R三个target分别组合EXEMPT、APPLY、requestLegacy、preserveLegacy、已有legacy、WRITE_MEDIA_STORAGE和forced scoped，计算基本READ grant、普通READ op、LEGACY_STORAGE候选表及mount mode。最后加入一个shared UID不同target包，比较UI侧单包判断与system_server最小target判断。
+为P/Q/R三个target分别组合EXEMPT、APPLY、requestLegacy、preserveLegacy、已有legacy、WRITE_MEDIA_STORAGE和forced scoped，计算基本READ grant、普通READ op、LEGACY_STORAGE候选表及mount mode。算mount mode时按第87节的**完整优先级**逐行判断，额外加入“普通非特殊应用、无FULL资格、有`INSTALL_PACKAGES`且WRITE有效”和“普通非特殊应用、LEGACY allowed但READ/WRITE都无效”两例，解释为什么分别落`INSTALLER`与`DEFAULT`，不能都写成`WRITE`或`NONE`。最后加入一个shared UID不同target包，比较UI侧单包判断与system_server最小target判断。
 
 ## 116. 推荐的只读排障顺序
 
-先从平台Manifest和PermissionInfo确认hard/soft/immutable；用完整userId查询目标包requested、grant和三个EXEMPT；再看APPLY、REVIEW、REVOKED_COMPAT；列出shared UID所有包与最小target；分别读取UID mode、package mode、raw mode及LEGACY_STORAGE；检查PermissionPolicy started/pending sync；最后看StorageManager FUSE开关、legacy UID缓存、mount mode和进程是否在op改变前已启动。
+先从平台Manifest和PermissionInfo确认hard/soft/immutable；用完整userId查询目标包requested、grant和三个EXEMPT；再看APPLY、REVIEW、REVOKED_COMPAT；列出shared UID所有包与最小target；分别读取UID mode、package mode、raw mode及LEGACY_STORAGE；检查PermissionPolicy started/pending sync；最后按StorageManager的NONE/PASS_THROUGH/ANDROID_WRITABLE/FULL/INSTALLER/LEGACY/DEFAULT优先级核对FUSE开关、特殊身份、普通READ/WRITE与安装AppOp，再看legacy UID缓存和进程是否在op改变前已启动。
 
 ## 117. 推荐断点链
 

@@ -12,7 +12,7 @@
 
 ## 3. 先区分五个容易混在一起的事实
 
-“已授权”回答应用是否拥有某个运行时permission；“AppOp允许”回答某类敏感操作在当前模式下能否交付；“最近使用”来自AppOps最后访问时间；“正在使用”来自活跃AppOp或运行中的`OpEntry`；“用户敏感”是PermissionController维护的展示策略flags。五者相关但不等价，任何一个页面都只是选取其中几项组合呈现。
+“已授权”回答应用是否拥有某个运行时permission；“AppOp允许”回答某类敏感操作在当前模式下能否交付；“最近使用”来自AppOps最后访问时间；“正在运行的操作”可由活跃AppOp或`OpEntry.isRunning()`观察；“用户敏感”是PermissionController维护的展示策略flags。五者相关但不等价。尤其状态栏隐私Chip不等于严格意义的“此刻正在运行”：SystemUI还会把成功的瞬时`noteOp`暂留一小段时间。
 
 ## 4. 本章的四条主线
 
@@ -64,31 +64,40 @@ Activity优先读取`EXTRA_SESSION_ID`；若是`INVALID_SESSION_ID`，就不断�
 
 ## 12. 路由源码的关键骨架
 
+下面只摘`packages/apps/PermissionController/src/com/android/permissioncontroller/permission/ui/ManagePermissionsActivity.java:127-154`中**前两个case的连续原文**。它们已说明同一个受保护Activity会按action分流，但`MANAGE_APP_PERMISSION(S)`、`MANAGE_PERMISSION_APPS`等后续case仍在这个`switch`下面，不能把本框当作完整路由表。特别注意主权限页对Auto/TV另建Fragment，而手机端才设置导航图；用量页还受Dashboard开关控制。
+
 ```java
-switch (action) {
-    case Intent.ACTION_MANAGE_PERMISSIONS:
-        Navigation.findNavController(this, R.id.nav_host_fragment)
-                .setGraph(R.navigation.nav_graph, arguments);
-        return;
-    case Intent.ACTION_REVIEW_PERMISSION_USAGE:
-        if (!UtilsKt.shouldShowPermissionsDashboard()) {
-            finish();
-            return;
-        }
-        androidXFragment = PermissionUsageFragment.newInstance(groupName, Long.MAX_VALUE);
-        break;
-    case Intent.ACTION_MANAGE_APP_PERMISSIONS:
-        setNavGraph(AppPermissionGroupsFragment.createArgs(
-                packageName, userHandle, sessionId, true), R.id.app_permission_groups);
-        return;
-    case Intent.ACTION_MANAGE_PERMISSION_APPS:
-        setNavGraph(PermissionAppsFragment.createArgs(permissionGroupName, sessionId),
-                R.id.permission_apps);
-        return;
-}
+        switch (action) {
+            case Intent.ACTION_MANAGE_PERMISSIONS:
+                if (DeviceUtils.isAuto(this)) {
+                    androidXFragment = AutoManageStandardPermissionsFragment.newInstance();
+                } else if (DeviceUtils.isTelevision(this)) {
+                    androidXFragment =
+                            com.android.permissioncontroller.permission.ui.television
+                                    .ManagePermissionsFragment.newInstance();
+                } else {
+                    Bundle arguments = new Bundle();
+                    arguments.putLong(EXTRA_SESSION_ID, sessionId);
+                    setContentView(R.layout.nav_host_fragment);
+                    Navigation.findNavController(this, R.id.nav_host_fragment).setGraph(
+                            R.navigation.nav_graph, arguments);
+                    return;
+
+                }
+                break;
+
+            case Intent.ACTION_REVIEW_PERMISSION_USAGE: {
+                if (!UtilsKt.shouldShowPermissionsDashboard()) {
+                    finish();
+                    return;
+                }
+
+                String groupName = getIntent().getStringExtra(Intent.EXTRA_PERMISSION_GROUP_NAME);
+                androidXFragment = PermissionUsageFragment.newInstance(groupName, Long.MAX_VALUE);
+            } break;
 ```
 
-代码真正说明的是“一个受保护Activity，多种查询视角”；它没有说明每个设备形态的UI完全相同，也没有说明用量页默认可用。
+代码说明“一个受保护Activity，多种查询视角”，但不同设备形态的UI并不完全相同，用量页也非默认可用。后续应用与权限组路由应继续读同一`switch`的余下case，而不是把旧示意里的`setNavGraph(...)`参数当成真实调用。
 
 ## 13. ACTION_MANAGE_PERMISSIONS进入权限总览
 
@@ -256,22 +265,24 @@ Loader遇到declaring package不是`android`的组会跳过。三方自定义危
 
 ## 54. PermissionUsages的核心聚合代码
 
+以下逐字摘自`packages/apps/PermissionController/src/com/android/permissioncontroller/permission/debug/PermissionUsages.java`中请求历史AppOps的连续片段。`GroupUsage`里“取最大最近时间”和“历史次数求和”在后续不同方法中，不能拼成同一段Java源码。
+
 ```java
-HistoricalOpsRequest request = new HistoricalOpsRequest.Builder(begin, end)
-        .setUid(filterUid)
-        .setPackageName(filterPackageName)
+final HistoricalOpsRequest request = new HistoricalOpsRequest.Builder(
+        mFilterBeginTimeMillis, mFilterEndTimeMillis)
+        .setUid(mFilterUid)
+        .setPackageName(mFilterPackageName)
         .setOpNames(new ArrayList<>(opNames))
         .setFlags(AppOpsManager.OP_FLAGS_ALL_TRUSTED)
         .build();
-appOpsManager.getHistoricalOps(request, Runnable::run, ops -> {
-    historicalOpsRef.set(ops);
-    latch.countDown();
-});
-latch.await(5, TimeUnit.DAYS);
-
-// GroupUsage中：最近时间取组内各op最大值，历史次数取各op之和。
-aggregate = Math.max(aggregate, extractor.apply(opEntry));
-aggregate += extractor.apply(historicalOp);
+appOpsManager.getHistoricalOps(request, Runnable::run,
+        (HistoricalOps ops) -> {
+            historicalOpsRef.set(ops);
+            latch.countDown();
+        });
+try {
+    latch.await(5, TimeUnit.DAYS);
+} catch (InterruptedException ignored) { }
 ```
 
 “最大最后时间”和“历史次数求和”是两种不同聚合，不能拿前者推导后者，也不能把access count当成读取数据量。
@@ -314,7 +325,7 @@ Loader按recording client UID收集`AudioRecordingConfiguration`。若该UID任�
 
 ## 64. 页面不是持续实时刷新
 
-`reloadData()`启动Loader，手动刷新菜单会重新加载；数据构建完成后页面调用`stopLoader()`。它不像SystemUI监听活跃AppOps那样不断更新。把页面停留十分钟不操作，不能假定列表每秒反映最新访问。
+`reloadData()`启动Loader，手动刷新菜单会重新加载；数据构建完成后页面调用`stopLoader()`。它不像SystemUI监听active与noted变化那样不断更新。把页面停留十分钟不操作，不能假定列表每秒反映最新访问。
 
 ## 65. 页面先按历史count过滤
 
@@ -362,11 +373,35 @@ AppOps知道某UID/包对某op的访问时间、持续时长和聚合次数，�
 
 ## 76. 实时隐私指示器走另一条链
 
-SystemUI的`PrivacyItemController`不加载历史count，而是订阅`AppOpsController`的活跃AppOps。它把相机、麦克风、电话通话相机/麦克风以及位置op映射为`PrivacyItem(type, package, uid)`，去重后通知状态栏组件。实时指示与实验用量页共享AppOps事实，但查询方式、生命周期和开关都不同。
+SystemUI的`PrivacyItemController`不加载历史count，而是订阅`AppOpsController`；后者的r48实现同时维护`mActiveItems`与短暂保留的`mNotedItems`。它把相机、麦克风、电话通话相机/麦克风以及位置op映射为`PrivacyItem(type, package, uid)`，去重后通知状态栏组件。因而Chip表示“当前活跃或刚刚成功访问”，不是逐毫秒的正在运行证明；实验用量页另查LAST/HISTORICAL，查询方式、生命周期和开关都不同。
 
 ## 77. SystemUI监听哪些Op
 
-麦克风/相机集合包括`OP_CAMERA`、`OP_PHONE_CALL_CAMERA`、`OP_RECORD_AUDIO`、`OP_PHONE_CALL_MICROPHONE`；位置集合包括粗略和精确位置。只要有UI callback且对应功能开关开启，Controller便注册监听。没有消费者时会停止监听并清空privacyList，避免无意义常驻工作。
+麦克风/相机集合包括`OP_CAMERA`、`OP_PHONE_CALL_CAMERA`、`OP_RECORD_AUDIO`、`OP_PHONE_CALL_MICROPHONE`；位置集合包括粗略和精确位置。只要回调列表非空且对应功能开关开启，`PrivacyItemController`便注册监听。底层`AppOpsControllerImpl`同时`startWatchingActive()`和`startWatchingNoted()`：只有结果为`MODE_ALLOWED`的noted事件会加入短暂列表，默认至少保留5秒；同一`(op, uid, package)`在这段时间再次发生时会重排移除任务。`getActiveAppOpsForUser()`合并可见的active和noted，再由PrivacyItemController按当前用户、开关及类型过滤。因此刚刚一次成功`noteOp`也可能让Chip短暂出现，拒绝的note、非用户可见项则不能仅凭发生过调用就推断会显示。
+
+下面是`frameworks/base/packages/SystemUI/src/com/android/systemui/appops/AppOpsControllerImpl.java:438-454`的连续源码；`addNoted()`把item放进`mNotedItems`并安排5秒后移除，`getActiveAppOpsForUser()`实际读取两份列表：
+
+```java
+@Override
+public void onOpNoted(int code, int uid, String packageName, int result) {
+    if (DEBUG) {
+        Log.w(TAG, "Noted op: " + code + " with result "
+                + AppOpsManager.MODE_NAMES[result] + " for package " + packageName);
+    }
+    if (result != AppOpsManager.MODE_ALLOWED) return;
+    boolean notedAdded = addNoted(code, uid, packageName);
+    if (!notedAdded) return; // early return
+    boolean alsoActive;
+    synchronized (mActiveItems) {
+        alsoActive = getAppOpItemLocked(mActiveItems, code, uid, packageName) != null;
+    }
+    if (!alsoActive) {
+        notifySuscribers(code, uid, packageName, true);
+    }
+}
+```
+
+当最后一个回调被明确移除，或两个功能开关都关掉时，Controller会停止监听并清空列表；但回调保存在弱引用列表中，单靠消费者被GC不必然立即触发`setListeningState()`，不能把弱引用等同于自动注销。
 
 ## 78. 两个实时开关的范围不同
 
@@ -378,12 +413,15 @@ SystemUI的`PrivacyItemController`不加载历史count，而是订阅`AppOpsCont
 sequenceDiagram
     participant App as "应用/系统服务"
     participant Ops as "AppOpsService"
+    participant Bridge as "SystemUI AppOpsControllerImpl"
     participant SysUI as "SystemUI PrivacyItemController"
     participant Chip as "QuickStatusBarHeader隐私Chip"
     participant PC as "PermissionController持续使用弹窗"
-    App->>Ops: startOp/noteOp 相机、麦克风或位置
-    Ops-->>SysUI: 活跃AppOp变化
-    SysUI->>SysUI: 按当前user与profile映射、去重、按开关过滤
+    App->>Ops: startOp或成功noteOp：相机、麦克风或位置
+    Ops-->>Bridge: active变化或noted事件
+    Bridge->>Bridge: active列表；noted默认暂留至少5秒
+    Bridge-->>SysUI: 可见的当前active或近期noted变化
+    SysUI->>SysUI: 按当前user与profile、开关映射去重
     SysUI-->>Chip: PrivacyItem列表
     Chip->>PC: ACTION_REVIEW_ONGOING_PERMISSION_USAGE
     PC->>Ops: 查询最近5秒或仍running的OpEntry
@@ -392,11 +430,11 @@ sequenceDiagram
 
 ## 80. current users包含当前用户及其profiles
 
-Controller维护`currentUserIds`，响应用户切换、工作资料可用与不可用广播。更新列表时只查询这些用户的活跃AppOps。工作资料暂停后，其隐私项应随profile状态刷新，而不是永远留在主用户Chip中。
+Controller维护`currentUserIds`，响应用户切换、工作资料可用与不可用广播。更新列表时对这些用户调用`getActiveAppOpsForUser()`；方法名虽有Active，却会合并可见的active与近期noted两份列表。工作资料暂停后，其隐私项应随profile状态刷新，而不是永远留在主用户Chip中。
 
 ## 81. callback使用WeakReference
 
-SystemUI将消费者callback包装为弱引用，并在remove时顺便清理已被GC的引用。这降低状态栏生命周期变化造成泄漏的风险。弱引用也意味着Controller不能假定所有注册者永远存在，通知循环每次都先`get()`判空。
+SystemUI将消费者callback包装为弱引用，并在remove时顺便清理已被GC的引用。这降低状态栏生命周期变化造成强引用泄漏的风险。通知循环每次都先`get()`判空；但`setListeningState()`看的是引用列表是否为空，不会因弱引用目标恰好被GC而自动重算，仍应显式remove。弱引用保证“不强持有对象”，不保证“无需注销监听”。
 
 ## 82. 隐私Chip还替代旧状态栏图标槽
 
@@ -452,20 +490,31 @@ PackageManager提供`FLAG_PERMISSION_USER_SENSITIVE_WHEN_GRANTED`和`...WHEN_DEN
 
 ## 95. 用户敏感推导的核心源码
 
+以下两段分别摘自`packages/apps/PermissionController/src/com/android/permissioncontroller/permission/data/UserSensitivityLiveData.kt`，中间省略源码注释但不合并成一段可编译代码。特别注意：只有`previousFlags != null`时才做shared UID合并。
+
 ```kotlin
 var flags = if (pkgIsSystemApp && !pkgHasLauncherIcon) {
-    val grantedByDefault = pm.getPermissionFlags(perm, pkg.packageName, user) and
-        PackageManager.FLAG_PERMISSION_GRANTED_BY_DEFAULT != 0
-    if (grantedByDefault) 0
-    else PackageManager.FLAG_PERMISSION_USER_SENSITIVE_WHEN_GRANTED
+    val permGrantedByDefault = pm.getPermissionFlags(perm, pkg.packageName,
+        user) and PackageManager.FLAG_PERMISSION_GRANTED_BY_DEFAULT != 0
+
+    if (permGrantedByDefault) {
+        0
+    } else {
+        PackageManager.FLAG_PERMISSION_USER_SENSITIVE_WHEN_GRANTED
+    }
 } else {
     Utils.FLAGS_ALWAYS_USER_SENSITIVE
 }
+```
 
-flags = if (pkg.uid < Process.FIRST_APPLICATION_UID) {
-    flags and previousFlags   // well-known UID倾向隐藏
-} else {
-    flags or previousFlags    // 普通shared UID倾向显示
+```kotlin
+val previousFlags = userSensitiveState.permStates[perm]
+if (previousFlags != null) {
+    flags = if (pkg.uid < Process.FIRST_APPLICATION_UID) {
+        flags and previousFlags
+    } else {
+        flags or previousFlags
+    }
 }
 ```
 
@@ -551,7 +600,7 @@ flowchart TD
 
 ## 111. 复读后的关键校正
 
-第一次阅读最容易把Permission Hub说成Android 11正式隐私仪表盘，把`isSystem`说成预装应用，把ASK说成当前必然拒绝，把状态栏Chip说成历史审计，把位置通知说成自动撤权。复读后应坚持五问：页面入口由哪个action和开关控制、UI类别由哪些底层位推导、数据是LAST还是HISTORICAL、是否按当前user/profile过滤、动作是提醒还是改变权威权限。
+第一次阅读最容易把Permission Hub说成Android 11正式隐私仪表盘，把`isSystem`说成预装应用，把ASK说成当前必然拒绝，把状态栏Chip说成历史审计或“每一刻都在运行”，把位置通知说成自动撤权。复读后应坚持五问：页面入口由哪个action和开关控制、UI类别由哪些底层位推导、数据是LAST/HISTORICAL还是active与近期noted、是否按当前user/profile过滤、动作是提醒还是改变权威权限。
 
 ## 112. macOS只读练习一：画出五种设置入口
 
@@ -582,10 +631,13 @@ sed -n '205,380p' packages/apps/PermissionController/src/com/android/permissionc
 sed -n '330,560p' packages/apps/PermissionController/src/com/android/permissioncontroller/permission/debug/PermissionUsageFragment.java
 sed -n '120,275p' packages/apps/PermissionController/src/com/android/permissioncontroller/permission/model/AppPermissionUsage.java
 sed -n '45,285p' frameworks/base/packages/SystemUI/src/com/android/systemui/privacy/PrivacyItemController.kt
+sed -n '110,205p' frameworks/base/packages/SystemUI/src/com/android/systemui/appops/AppOpsControllerImpl.java
+sed -n '240,280p' frameworks/base/packages/SystemUI/src/com/android/systemui/appops/AppOpsControllerImpl.java
+sed -n '382,460p' frameworks/base/packages/SystemUI/src/com/android/systemui/appops/AppOpsControllerImpl.java
 sed -n '90,235p' packages/apps/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/ReviewOngoingUsageFragment.java
 ```
 
-列出“刚刚一次noteOp”“持续startOp”“历史count存在但last超窗”“hub2开而旧hub关”“只有camera_mic开”五种情形，判断实验页、SystemUI Chip和持续使用弹窗各自是否可能出现，并写明不确定项还需观察哪个值。
+列出“刚刚一次MODE_ALLOWED的noteOp”“一次被拒绝的noteOp”“持续startOp”“历史count存在但last超窗”“hub2开而旧hub关”“只有camera_mic开”六种情形，判断实验页、SystemUI Chip和持续使用弹窗各自是否可能出现，并写明不确定项还需观察哪个值。特别画出成功note后0—5秒的Chip，以及noted已移除但历史LAST仍在的状态；这两个状态不能只用`OpEntry.isRunning()`推导。
 
 ## 115. macOS只读练习四：手推用户敏感与后台位置候选
 
@@ -601,7 +653,7 @@ sed -n '570,725p' packages/apps/PermissionController/src/com/android/permissionc
 
 ## 116. 推荐的只读排障顺序
 
-先记录Android基线、userId、完整UID、包名和目标页面action；再看Manifest组件权限与DeviceConfig真实key；设置分类异常时查组内grant/background/ONE_TIME/USER_FIXED和两位USER_SENSITIVE；历史页异常分别查last、historical、两个hub key与过滤；Chip异常查active AppOp、当前profile和camera/mic开关；后台位置提醒最后查Job、限流、feature enabled time、proxy与already-notified文件。
+先记录Android基线、userId、完整UID、包名和目标页面action；再看Manifest组件权限与DeviceConfig真实key；设置分类异常时查组内grant/background/ONE_TIME/USER_FIXED和两位USER_SENSITIVE；历史页异常分别查last、historical、两个hub key与过滤；Chip异常分别查active与近5秒noted列表、用户可见性、当前profile和camera/mic开关；后台位置提醒最后查Job、限流、feature enabled time、proxy与already-notified文件。
 
 ## 117. 推荐断点链
 
@@ -613,7 +665,7 @@ sed -n '570,725p' packages/apps/PermissionController/src/com/android/permissionc
 
 ## 119. 本章知识闭环
 
-受保护的ManagePermissionsActivity把系统深链路由到不同查询视角；LiveData从按用户grant、flags、AppOps和应用资料推导易懂分类；实验Permission Hub把AppOps LAST与HISTORICAL聚合成默认关闭的内部页面；SystemUI只监听活跃AppOps并通过受保护弹窗解释当前使用；PermissionPolicyService维护用户敏感flags；LocationAccessCheck再以这些flags、真实后台访问、限流和去重决定是否提醒。展示、审计、实时提示和撤权策略由同一批底层事实组成，却不能互相替代。
+受保护的ManagePermissionsActivity把系统深链路由到不同查询视角；LiveData从按用户grant、flags、AppOps和应用资料推导易懂分类；实验Permission Hub把AppOps LAST与HISTORICAL聚合成默认关闭的内部页面；SystemUI把活跃AppOp与短暂保留的成功noted事件合成隐私Chip，并通过受保护弹窗解释近期或持续使用；PermissionPolicyService维护用户敏感flags；LocationAccessCheck再以这些flags、真实后台访问、限流和去重决定是否提醒。展示、审计、实时提示和撤权策略由同一批底层事实组成，却不能互相替代。
 
 ## 120. 下一章预告
 

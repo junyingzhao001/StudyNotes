@@ -449,7 +449,17 @@ ART还支持`table_override_`用于工具/测试拦截。`GetFunctionTable()`在
 
 ## 91. critical数组/字符串访问为何单独追踪
 
-`GetPrimitiveArrayCritical`等可能钉住或直接暴露内存，长时间停留会阻碍GC；JNIEnvExt用`critical_`计嵌套次数并记录开始CPU时间。CheckJNI确保release配对、限制期间其他调用并可提示持有过久。它与`@CriticalNative`是两个容易同名混淆的概念：前者是JNI API临界获取，后者是native方法调用约定。
+`GetPrimitiveArrayCritical`等可能钉住或直接暴露内存，长时间停留可能妨碍GC；JNIEnvExt用`critical_`计嵌套次数。CheckJNI在最外层critical get时记录的是**当前线程CPU时间**，在最后一次release时仍用线程CPU时间相减；对应`art/runtime/jni/check_jni.cc`的两条原文语句分别是：
+
+```cpp
+        threadEnv->SetCriticalStartUs(self->GetCpuMicroTime());
+```
+
+```cpp
+        uint64_t critical_duration_us = self->GetCpuMicroTime() - threadEnv->GetCriticalStartUs();
+```
+
+`art/runtime/thread.cc`里的`Thread::GetCpuMicroTime()`在Android/Linux分支取该pthread的CPU clock。于是这里的“过久”告警衡量的是线程实际消耗的CPU时间，不是`System.nanoTime()`式的经过时间：线程长时间睡眠或被调度走时，这个差值可能很小。CheckJNI仍会检查release配对并限制critical期间的其他JNI调用，但不能把它的时长告警当作GC受阻墙钟时间的完整监控。它与`@CriticalNative`也是两个不同概念：前者是JNI API临界获取，后者是native方法调用约定。
 
 ## 92. CheckJNI不能替你证明哪些事
 
@@ -600,9 +610,9 @@ rg -n "SetCheckJniEnabled|table_override_|GetObjectRefType|dumpReferenceTables" 
 
 先读`indirect_reference_table.h/-inl.h`掌握编码和验证，再读`.cc`的hole/segment算法；接着读`JNIEnvExt`和`jni_internal`的local/global API；然后从`jni_compiler.cc`到`quick_jni_entrypoints.cc`对齐HandleScope与隐式segment；再读`Thread::DecodeJObject`统一四路；最后读JavaVM weak清扫和CheckJNI。先有表示地图，再看并发细节，最不容易迷路。
 
-## 117. 复读后专门修正的九处表述
+## 117. 复读后专门修正的十处表述
 
-第一，kind 0改为“HandleScope或非法”，不说成非法保留值。第二，参数local与IRT local分开。第三，serial明确会回绕。第四，Capacity明确包含hole。第五，普通`SynchronizedGet`不虚构显式加锁。第六，r48超过16 local警告明确被`if(false)`禁用。第七，cleared weak与deleted槽分开。第八，GetObjectRefType明确不是有效性验证。第九，FastNative仍有HandleScope/local段，只有CriticalNative无引用桥。
+第一，kind 0改为“HandleScope或非法”，不说成非法保留值。第二，参数local与IRT local分开。第三，serial明确会回绕。第四，Capacity明确包含hole。第五，普通`SynchronizedGet`不虚构显式加锁。第六，r48超过16 local警告明确被`if(false)`禁用。第七，cleared weak与deleted槽分开。第八，GetObjectRefType明确不是有效性验证。第九，FastNative仍有HandleScope/local段，只有CriticalNative无引用桥。第十，CheckJNI的critical时长告警使用线程CPU时间，不能当作实际经过时间或GC受阻时长的完整证据。
 
 ## 118. 本章自测题
 

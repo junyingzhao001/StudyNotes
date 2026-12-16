@@ -139,6 +139,8 @@ WMS获得目标Activity type、远程runner、Activity层回调、displayId、`R
 
 ## 29. Activity层到WMS层的关键交接源码
 
+下段按 `frameworks/base/services/core/java/com/android/server/wm/RecentsAnimation.java:232-250` 的 `startRecentsActivity()` 执行顺序摘录，省略了原文件穿插的注释；它不是完整方法。特别是 `initializeRecentsAnimation()` 之后才调用 `ensureActivitiesVisible()`，源码注释明确要求先取得待动画的可见 Task，再刷新 launch-behind 目标的可见性；不能仅凭这段推断远程 runner 的回调已执行完，也不能推断一定成功创建了 leash。
+
 ```java
 targetActivity.mLaunchTaskBehind = true;
 mLaunchedTargetActivity = targetActivity;
@@ -153,7 +155,7 @@ mWindowManager.initializeRecentsAnimation(mTargetActivityType, recentsAnimationR
 mService.mRootWindowContainer.ensureActivitiesVisible(null, 0, PRESERVE_WINDOWS);
 ```
 
-这段顺序说明：先让目标具备launch-behind语义并创建leash，再刷新Activity可见性；不能把`ensureActivitiesVisible()`误当作创建RemoteAnimationTarget的入口。
+这段顺序说明：先给目标设置launch-behind并让WMS**尝试**初始化动画候选和leash，再刷新Activity可见性；若候选全被过滤，WMS可能直接取消，不能把`ensureActivitiesVisible()`误当作创建RemoteAnimationTarget的入口，更不能把一次初始化调用等同于动画已交给Launcher。
 
 ## 30. WMS controller初始化的第一步
 
@@ -261,19 +263,28 @@ adapter用Task top visible Activity的`findMainWindow()`创建target；mainWindo
 
 只比较top visible Activity的activity type是否等于目标HOME/RECENTS type：相等为`MODE_OPENING`，其余为`MODE_CLOSING`。这里的opening/closing描述本次过渡角色，不表示Activity此刻刚创建或正在执行`onStart()`/`onStop()`。
 
+以下是 `TaskAnimationAdapter.createRemoteAnimationTarget()` 的连续摘录。`contentInsets` 不只是主窗口 Insets，还会加上 Letterbox Insets；`mainWindow` 找不到时直接返回 null，没有目标对象。
+
 ```java
 final ActivityRecord topApp = mTask.getTopVisibleActivity();
-final WindowState mainWindow = topApp != null ? topApp.findMainWindow() : null;
+final WindowState mainWindow = topApp != null
+        ? topApp.findMainWindow()
+        : null;
 if (mainWindow == null) {
     return null;
 }
+final Rect insets = new Rect();
+mainWindow.getContentInsets(insets);
+InsetUtils.addInsets(insets, mainWindow.mActivityRecord.getLetterboxInsets());
 final int mode = topApp.getActivityType() == mTargetActivityType
-        ? MODE_OPENING : MODE_CLOSING;
+        ? MODE_OPENING
+        : MODE_CLOSING;
 mTarget = new RemoteAnimationTarget(mTask.mTaskId, mode, mCapturedLeash,
         !topApp.fillsParent(), mainWindow.mWinAnimator.mLastClipRect,
         insets, mTask.getPrefixOrderIndex(), new Point(mBounds.left, mBounds.top),
         mLocalBounds, mBounds, mTask.getWindowConfiguration(),
         mIsRecentTaskInvisible, null, null);
+return mTarget;
 ```
 
 ## 53. RemoteAnimationTarget最重要的字段
@@ -474,18 +485,33 @@ controller注册的AppTransitionListener在transition starting或cancelled时执
 
 ## 99. 截图取消的核心源码
 
+下面两段分别按原序摘自 `frameworks/base/services/core/java/com/android/server/wm/RecentsAnimationController.java:606-620` 和 `frameworks/base/services/core/java/com/android/server/wm/RecentsAnimationController.java:690-696`，中间隔着普通取消分支和截图获取逻辑，且省略部分空行，**不是连续逐字代码**。第一段保留了 runner 跨进程回调可能抛 `RemoteException` 的处理；第二段展示截图替身如何接管动画。只有成功取得 snapshot 才建立截图 animator 并转移原 Task animator。
+
 ```java
 mCanceled = true;
-final Task task = mPendingAnimations.get(0).mTask;
-final TaskSnapshot taskSnapshot = screenshotRecentTask(task, reorderMode);
-mRunner.onAnimationCanceled(taskSnapshot);
-if (taskSnapshot == null) {
-    mCallbacks.onAnimationFinished(reorderMode, false);
+if (screenshot) {
+    // Screen shot previous task when next task starts transition and notify the runner.
+    // We will actually finish the animation once the runner calls cleanUpScreenshot().
+    final Task task = mPendingAnimations.get(0).mTask;
+    final TaskSnapshot taskSnapshot = screenshotRecentTask(task, reorderMode);
+    try {
+        mRunner.onAnimationCanceled(taskSnapshot);
+    } catch (RemoteException e) {
+        Slog.e(TAG, "Failed to cancel recents animation", e);
+    }
+    if (taskSnapshot == null) {
+        mCallbacks.onAnimationFinished(reorderMode, false /* sendUserLeaveHint */);
+    }
 }
+```
 
-// screenshotRecentTask():
-mRecentScreenshotAnimator = new SurfaceAnimator(animatable,
-        (type, anim) -> mCallbacks.onAnimationFinished(reorderMode, false), mService);
+```java
+mRecentScreenshotAnimator = new SurfaceAnimator(
+        animatable,
+        (type, anim) -> {
+            ProtoLog.d(WM_DEBUG_RECENTS_ANIMATIONS, "mRecentScreenshotAnimator finish");
+            mCallbacks.onAnimationFinished(reorderMode, false /* sendUserLeaveHint */);
+        }, mService);
 mRecentScreenshotAnimator.transferAnimation(task.mSurfaceAnimator);
 ```
 

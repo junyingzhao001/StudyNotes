@@ -40,6 +40,22 @@ flowchart LR
 
 它先调用`SetFieldObjectWithoutWriteBarrier`把压缩引用写入字段；若new_value非null，再调用`WriteBarrier::ForFieldWrite<kWithoutNullCheck>`，随后做debug字段赋值检查。这里是post-write barrier，不是写前保存旧值的SATB barrier。
 
+`art/runtime/mirror/object-inl.h` 的连续原文能直接看到“先写、后标卡”的顺序：
+
+```cpp
+inline void Object::SetFieldObject(MemberOffset field_offset, ObjPtr<Object> new_value) {
+  SetFieldObjectWithoutWriteBarrier<kTransactionActive, kCheckTransaction, kVerifyFlags,
+      kIsVolatile>(field_offset, new_value);
+  if (new_value != nullptr) {
+    WriteBarrier::ForFieldWrite<WriteBarrier::kWithoutNullCheck>(this, field_offset, new_value);
+    // TODO: Check field assignment could theoretically cause thread suspension, TODO: fix this.
+    CheckFieldAssignment(field_offset, new_value);
+  }
+}
+```
+
+这里的 `this` 是被改写字段的容器对象；null 分支直接跳过后面的卡标记。注释还提示字段赋值检查与潜在线程暂停的关系尚有待处理，不能把任意自定义 setter 的“先写、很久以后再补屏障”视为同一合同。
+
 ## 7. 只有reference store需要这条卡屏障
 
 int、long、float等primitive字段不形成对象可达边，不需卡标记。编译器的`StoreNeedsWriteBarrier`明确要求数据类型为reference且不是编译期null常量；C++镜像对象setter也只在对象引用版本接入。
@@ -55,6 +71,22 @@ int、long、float等primitive字段不形成对象可达边，不需卡标记�
 ## 10. 为什么field offset在屏障里未使用
 
 r48的卡表粒度按“对象起始地址”归类，扫描命中后会访问整个对象的所有reference fields，因此无需精确记录哪一个字段变了。offset仍保留在API中，便于接口表达语义和未来更细粒度实现，但当前标为`ATTRIBUTE_UNUSED`。
+
+`art/runtime/write_barrier-inl.h` 的连续原文把真正参与标卡的参数列清楚了：
+
+```cpp
+inline void WriteBarrier::ForFieldWrite(ObjPtr<mirror::Object> dst,
+                                        MemberOffset offset ATTRIBUTE_UNUSED,
+                                        ObjPtr<mirror::Object> new_value) {
+  if (kNullCheck == kWithNullCheck && new_value == nullptr) {
+    return;
+  }
+  DCHECK(new_value != nullptr);
+  GetCardTable()->MarkCard(dst.Ptr());
+}
+```
+
+`MarkCard` 收到的是 `dst` 对象地址，不是 `field_offset` 算出的字段地址，更不是 `new_value` 地址。之后 `CardTable::CardFromAddr` 才把该对象地址映射为一字节卡记录。
 
 ## 11. 数组start/length为什么也未使用
 
@@ -621,7 +653,7 @@ rg -q 'array\[1\] = nonNull' "$TMP_DIR/array.java"
 
 ## 117. 生成后复读修正记录
 
-复读已把“写屏障直接mark新对象”修正为“dirty source card后延迟重扫”；把“字段在哪张卡就标哪张”修正为“按对象头card代表完整对象”；把aged从无限年龄计数修正为dirty→aged、其他→clean；把ModUnion/RememberedSet从粗/精二分改为space合同差异；并根据r48实际调用补上RememberedSet路径不可直接证明活跃的版本边界。
+复读已把“写屏障直接mark新对象”修正为“dirty source card后延迟重扫”；把“字段在哪张卡就标哪张”修正为“按对象头card代表完整对象”；把aged从无限年龄计数修正为dirty→aged、其他→clean；把ModUnion/RememberedSet从粗/精二分改为space合同差异；并根据r48实际调用补上RememberedSet路径不可直接证明活跃的版本边界。再次核源补上`SetFieldObject`的先写后标记及`ForFieldWrite`只把dst送往CardTable两段C++原文，让这些结论不只停留在文字和图上。
 
 ## 118. 必须保留的版本边界
 

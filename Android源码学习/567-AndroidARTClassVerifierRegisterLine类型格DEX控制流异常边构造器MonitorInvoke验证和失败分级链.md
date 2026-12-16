@@ -199,7 +199,19 @@ testCases.add(new TestCase("invoke-super abstract", "B18380491ConcreteClass", "f
         new Object[]{0}, new AbstractMethodError(), null));
 ```
 
-同一个测试框架同时期待`VerifyError`、算术异常和`AbstractMethodError`，正好提醒我们：验证器发现的问题未必都在类装载时以同一异常形式暴露。
+同一个测试框架同时期待`VerifyError`、算术异常和`AbstractMethodError`，因为它覆盖的不只是Verifier：有些样本验证失败，有些样本通过验证后在实际执行/调用分派时失败。不能把这些异常统称为“Verifier报错”。
+
+把`TestCase`构造器的后两个参数读成“期望异常对象、期望返回值”，这五行就容易区分：
+
+| 测试项 | 传入参数 | 测试框期望 |
+|---|---|---|
+| PackedSwitch key overflow | `123` | `VerifyError` |
+| MoveExceptionOnEntry | `0` | `VerifyError` |
+| MoveExc | 无 | `ArithmeticException` |
+| b/18380491 | `42` | 正常返回`42` |
+| invoke-super abstract | `0` | `AbstractMethodError` |
+
+这张表只归纳测试期望，不声称错误一定在同一阶段抛出。测试框通过反射取得方法并调用；如果被调方法抛异常，反射会包成`InvocationTargetException`，测试框再比较其`cause`的**异常类**。所以要定位“加载、验证、解析还是执行”哪一步失败，还得继续跟测试调用路径及对应smali，而不能仅凭`new VerifyError()`这一列推断时点。
 
 ## 40. 线程挂起检查不会改变验证数学
 

@@ -435,8 +435,9 @@ deflate先更新对象LockWord，再把Monitor持有的对象根置null，作为
 
 ## 64. 第一段真实Java源码：三个wait重载如何汇合
 
+以下是 `libcore/ojluni/src/main/java/java/lang/Object.java` 第441—443、526—527、567—569行的**三个不相邻源码签名/方法体选摘**，不是一个连续方法。`wait()`和`wait(long)`最终转到native `wait(long,int)`，但参数合法性、持锁校验和真正等待都在后续native路径。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Object.java
 public final void wait(long timeout) throws InterruptedException {
     wait(timeout, 0);
 }
@@ -595,9 +596,11 @@ Object文档保证中断异常不会在该对象锁状态恢复之前交给调�
 
 ## 85. 第二段真实Java源码：Android的sleep为何循环等待
 
+以下连续摘自 `libcore/ojluni/src/main/java/java/lang/Thread.java:424-456`。它位于 `sleep(long,int)` 前面的参数校验之后；保留了源码对“native sleep可能提前返回”的说明，不能把循环误读成单纯忙等。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Thread.java
 if (millis == 0 && nanos == 0) {
+    // ...but we still have to handle being interrupted.
     if (Thread.interrupted()) {
       throw new InterruptedException();
     }
@@ -607,16 +610,22 @@ if (millis == 0 && nanos == 0) {
 final int nanosPerMilli = 1000000;
 long start = System.nanoTime();
 long duration = (millis * nanosPerMilli) + nanos;
+
 Object lock = currentThread().lock;
 
+// The native sleep(...) method actually performs a special type of wait, which may return
+// early, so loop until sleep duration passes.
 synchronized (lock) {
     while (true) {
         sleep(lock, millis, nanos);
+
         long now = System.nanoTime();
         long elapsed = now - start;
+
         if (elapsed >= duration) {
             break;
         }
+
         duration -= elapsed;
         start = now;
         millis = duration / nanosPerMilli;
@@ -625,7 +634,7 @@ synchronized (lock) {
 }
 ```
 
-这段来自完整`sleep(long,int)`方法的核心。native `Thread_sleep()`实际调用`Monitor::Wait(..., kSleeping)`；Java用当前线程私有`lock`并循环计算剩余时间，抵抗底层提前返回。
+这段来自完整`sleep(long,int)`方法的核心。代码注释里的“...but”接着摘录前一行对JLS的说明：零时长sleep可以没有可观察的休眠效果，**但仍要处理已发生的中断**。非零时长下，native `Thread_sleep()`实际调用`Monitor::Wait(..., kSleeping)`；Java用当前线程私有`lock`并循环计算剩余时间，抵抗底层提前返回。
 
 ## 86. sleep与普通Object.wait的关键区别
 
@@ -647,9 +656,11 @@ Java层用单调时间计算已经睡过多久，避免系统时间人工调整�
 
 ## 89. 第三段真实Java源码：Android join等待的是专用lock
 
+以下连续摘自`libcore/ojluni/src/main/java/java/lang/Thread.java`，保留Android改动后的方法签名换行：
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Thread.java
-public final void join(long millis) throws InterruptedException {
+public final void join(long millis)
+throws InterruptedException {
     synchronized(lock) {
     long base = System.currentTimeMillis();
     long now = 0;

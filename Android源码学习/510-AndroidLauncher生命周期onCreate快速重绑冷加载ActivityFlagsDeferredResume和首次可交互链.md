@@ -38,6 +38,16 @@ flowchart TD
 
 TraceHelper以UI事件标记整段Launcher创建。它的结束点在onCreate后半，不代表首帧或Loader完成。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/Launcher.java`，`onCreate`入口）：
+
+```java
+protected void onCreate(Bundle savedInstanceState) {
+    Object traceToken = TraceHelper.INSTANCE.beginSection(ON_CREATE_EVT,
+            TraceHelper.FLAG_UI_EVENT);
+```
+
+Trace从`onCreate`开始；若要判断初始化阶段何时结束，还要向下找本方法的`endSection(traceToken)`，不能把开Trace当成首帧标志。
+
 ## 6. StrictMode只在调试开关启用
 
 会检测主线程磁盘/网络和泄漏对象，VM泄漏可penaltyDeath。普通产品构建不能假定这些检测开启。

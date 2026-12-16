@@ -50,6 +50,36 @@ flowchart LR
 
 函数依次设置 collector active，执行 Initialize；特定分代 full GC 先做 Marking；必要时启用 read-barrier entrypoints 并 gray immune objects；然后 Flip、Copying、可选验证、Reclaim、Finish。最后才清 active 和 `thread_running_gc_`。
 
+下面是 `art/runtime/gc/collector/concurrent_copying.cc` 中 `RunPhases()` 后半段的连续原文。`ReaderMutexLock` 包围的是并发阶段的共享 mutator 访问；只有可选验证分支显式创建 `ScopedPause`，不能把整个 Copying/Reclaim 画成一次持续的全局暂停。
+
+```cpp
+  FlipThreadRoots();
+  {
+    ReaderMutexLock mu(self, *Locks::mutator_lock_);
+    CopyingPhase();
+  }
+  // Verify no from space refs. This causes a pause.
+  if (kEnableNoFromSpaceRefsVerification) {
+    TimingLogger::ScopedTiming split("(Paused)VerifyNoFromSpaceReferences", GetTimings());
+    ScopedPause pause(this, false);
+    CheckEmptyMarkStack();
+    if (kVerboseMode) {
+      LOG(INFO) << "Verifying no from-space refs";
+    }
+    VerifyNoFromSpaceReferences();
+    if (kVerboseMode) {
+      LOG(INFO) << "Done verifying no from-space refs";
+    }
+    CheckEmptyMarkStack();
+  }
+  {
+    ReaderMutexLock mu(self, *Locks::mutator_lock_);
+    ReclaimPhase();
+  }
+  FinishPhase();
+  CHECK(is_active_);
+```
+
 ## 9. active 与 marking 不是同一开关
 
 `is_active_` 覆盖本次 CC 从开始到结束；`is_marking_` 在 flip callback 中开启，在 copying 尾部通过 checkpoint 关闭。读屏障是否需要真正 Mark 还检查线程本地 `GetIsGcMarking()`。因此 collector 已 active 时，线程也不一定正处于可产生 mark work 的阶段。
@@ -288,7 +318,23 @@ CC 已经把旧 region 标为将回收，并承诺任何暴露给 mutator 的 fr
 
 ## 64. 发布 forwarding 前必须有 release fence
 
-to_ref 的 class、payload、旧 LockWord 和 gray bit准备好后，`atomic_thread_fence(memory_order_release)` 防止后面的 field CAS/forwarding 发布跑到对象内容复制之前。看到 forwarding 的其他线程随后使用新对象时，不能读到尚未初始化的 payload。
+to_ref 的 class、payload、旧 LockWord 和 gray bit准备好后，源码先放 `atomic_thread_fence(memory_order_release)`，再尝试把旧对象的 LockWord 换成 forwarding address。下面是同文件 `ConcurrentCopying::Copy()` 的连续原文：
+
+```cpp
+    // Do a fence to prevent the field CAS in ConcurrentCopying::Process from possibly reordering
+    // before the object copy.
+    std::atomic_thread_fence(std::memory_order_release);
+
+    LockWord new_lock_word = LockWord::FromForwardingAddress(reinterpret_cast<size_t>(to_ref));
+
+    // Try to atomically write the fwd ptr.
+    bool success = from_ref->CasLockWord(old_lock_word,
+                                         new_lock_word,
+                                         CASMode::kWeak,
+                                         std::memory_order_relaxed);
+```
+
+注意 CAS 本身在这里标的是 `memory_order_relaxed`；不能误说成“forwarding CAS 自带 release”。源码注释点名的是防止 `ConcurrentCopying::Process` 里的 field CAS 与对象复制乱序；整套安全性还依赖读屏障、对象状态和其他同步点，不能仅凭这一行 fence 证明任意并发读取都安全。
 
 ## 65. forwarding address 借用旧对象 LockWord
 
@@ -618,7 +664,7 @@ rg -q 'allocationIndex = 0' "$TMP_DIR/alloc.java"
 
 ## 117. 生成后复读修正记录
 
-复读时已把“flip 时所有线程一直暂停到 roots 全处理完”修正为“全局 callback 在 pause 内，部分 runnable 线程可恢复后自行执行 visitor，GC 用 barrier 等齐”；把“CC 全搬”改为 evacuation/unevac选择；把“读屏障看 referent gray”改为 Baker field barrier先看 holder gray；把“CAS 输家直接释放”细分为 large free、小块 dummy+skipped map、non-moving free三种。
+复读时已把“flip 时所有线程一直暂停到 roots 全处理完”修正为“全局 callback 在 pause 内，部分 runnable 线程可恢复后自行执行 visitor，GC 用 barrier 等齐”；把“CC 全搬”改为 evacuation/unevac选择；把“读屏障看 referent gray”改为 Baker field barrier先看 holder gray；把“CAS 输家直接释放”细分为 large free、小块 dummy+skipped map、non-moving free三种。再次核源补上 RunPhases 的实际阶段调用和 Copy 的 fence/relaxed-CAS 顺序，避免把 Copying/Reclaim 误画成连续 STW，或把转发 CAS 误称 release CAS。
 
 ## 118. 必须保留的实现边界
 

@@ -127,9 +127,17 @@ ComponentName由包名和类名唯一标识代码组件；authority是ContentPro
 
 ## 28. 第一段关键源码：注册filter怎样选择索引
 
+以下是 `frameworks/base/services/core/java/com/android/server/IntentResolver.java:54-74` 的完整 `addFilter()` 方法。原先的简写跳过了 `localLOGV` 调试分支，却排版成完整方法；这里恢复它，避免读者对照源码时以为过滤器添加前没有日志路径。
+
 ```java
 public void addFilter(F f) {
     IntentFilter intentFilter = getIntentFilter(f);
+    if (localLOGV) {
+        Slog.v(TAG, "Adding filter: " + f);
+        intentFilter.dump(new LogPrinter(Log.VERBOSE, TAG, Log.LOG_ID_SYSTEM), "      ");
+        Slog.v(TAG, "    Building Lookup Maps:");
+    }
+
     mFilters.add(f);
     int numS = register_intent_filter(f, intentFilter.schemesIterator(),
             mSchemeToFilter, "      Scheme: ");
@@ -243,22 +251,53 @@ Intent有scheme时还从`mSchemeToFilter[scheme]`取一组。若同时有type，
 
 ## 48. 第二段关键源码：候选怎样变成结果
 
+下面两段分别连续摘自 `IntentResolver.java:753-766` 与 `781-807`，来自同一 `buildResolveList()` 循环，**中间隔着 auto-verify 的调试输出**。第一段是 stopped 与指定包过滤；第二段才做结果去重、`IntentFilter.match()`、DEFAULT要求和 `newResult()` 投影。第二段在 `match >= 0` 分支内截止，未闭合外层 `if`；负值匹配原因日志在后面，不是直接返回结果。
+
 ```java
-if (excludingStopped && isFilterStopped(filter, userId)) continue;
-if (packageName != null && !isPackageForFilter(packageName, filter)) continue;
-if (!allowFilterResult(filter, dest)) continue;
+if (excludingStopped && isFilterStopped(filter, userId)) {
+    if (debug) {
+        Slog.v(TAG, "  Filter's target is stopped; skipping");
+    }
+    continue;
+}
+
+// Is delivery being limited to filters owned by a particular package?
+if (packageName != null && !isPackageForFilter(packageName, filter)) {
+    if (debug) {
+        Slog.v(TAG, "  Filter is not from package " + packageName + "; skipping");
+    }
+    continue;
+}
+```
+
+```java
+// Do we already have this one?
+if (!allowFilterResult(filter, dest)) {
+    if (debug) {
+        Slog.v(TAG, "  Filter's target already added");
+    }
+    continue;
+}
 
 match = intentFilter.match(action, resolvedType, scheme, data, categories, TAG);
 if (match >= 0) {
+    if (debug) Slog.v(TAG, "  Filter matched!  match=0x" +
+            Integer.toHexString(match) + " hasDefault="
+            + intentFilter.hasCategory(Intent.CATEGORY_DEFAULT));
     if (!defaultOnly || intentFilter.hasCategory(Intent.CATEGORY_DEFAULT)) {
         final R oneResult = newResult(filter, match, userId);
+        if (debug) Slog.v(TAG, "    Created result: " + oneResult);
         if (oneResult != null) {
             dest.add(oneResult);
+            if (debug) {
+                dumpFilter(logPrintWriter, "    ", filter);
+                logPrintWriter.flush();
+                intentFilter.dump(logPrinter, "    ");
+            }
         }
     } else {
         hasNonDefaults = true;
     }
-}
 ```
 
 这段最重要的阅读结论是：match成功仍可能因DEFAULT、用户状态或结果投影失败而消失，进入dest后还会被PMS做包可见性等后过滤。
@@ -440,7 +479,9 @@ ChangeId `FILTER_APPLICATION_QUERY = 135549675`标注`@EnabledAfter(targetSdkVer
 
 `AppsFilter.canQueryViaComponents()`直接遍历潜在目标的services、activities、receivers、providers，只考虑exported组件，再用`IntentFilter.match(..., supportWildcards=true, protectedBroadcasts)`比对。它是在包添加/重算阶段预计算appId边，不是在每次API调用时重新走ComponentResolver排序和用户状态投影。
 
-## 90. 第三段关键源码：可见性白名单的主要短路
+## 90. 可见性白名单的主要短路：教学伪代码
+
+以下是把`frameworks/base/services/core/java/com/android/server/pm/AppsFilter.java`里的多段`try/finally`与shared UID分支压缩后的**判断提纲**，不是逐字Java源码；尤其`callingPkg`可能为null，真实代码会遍历共享UID的包成员。
 
 ```java
 if (callingAppId == targetAppId) return false;
@@ -453,7 +494,7 @@ if (mOverlayReferenceMapper.isValidActor(targetName, callingPackageName)) return
 return true;
 ```
 
-真实代码还处理shared UID中任一成员、feature开关、null状态、static shared library和日志；这段只保留主干，`false`的语义始终是“不应过滤”。
+真实代码还处理shared UID中任一成员、feature开关、null状态、static shared library和日志；这段只保留主干，`false`的语义始终是“不应过滤”。不要把短路列表当作完整的执行顺序或把`QUERY_ALL_PACKAGES`理解为总会自动通过。
 
 ## 91. `<queries><provider>`按authority建立边
 

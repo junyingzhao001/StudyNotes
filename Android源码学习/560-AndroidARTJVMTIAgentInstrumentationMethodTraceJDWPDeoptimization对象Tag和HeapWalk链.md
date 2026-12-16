@@ -71,8 +71,9 @@ sequenceDiagram
 
 ## 8. 第一段真实Java源码：公开入口怎样编码参数
 
+源码位置：`frameworks/base/core/java/android/os/Debug.java:2557-2567`。Java入口只负责检查库名并编码可选参数，native门禁在后续调用中。
+
 ```java
-// frameworks/base/core/java/android/os/Debug.java
 public static void attachJvmtiAgent(@NonNull String library, @Nullable String options,
         @Nullable ClassLoader classLoader) throws IOException {
     Preconditions.checkNotNull(library);
@@ -396,12 +397,15 @@ MonitorContendedEnter/Entered、MonitorWait/Waited来自ART monitor/park listene
 
 ## 57. 第二段真实Java源码：插桩与采样只差一个参数吗
 
+下面分别摘自`frameworks/base/core/java/android/os/Debug.java:1281-1283`和`frameworks/base/core/java/android/os/Debug.java:1304-1307`；源码中间有采样方法的Javadoc，它们不是一段紧邻的可编译代码。两者调用同一个`VMDebug.startMethodTracing()`，但传入不同的模式参数。
+
 ```java
-// frameworks/base/core/java/android/os/Debug.java
 public static void startMethodTracing(String tracePath, int bufferSize, int flags) {
     VMDebug.startMethodTracing(fixTracePath(tracePath), bufferSize, flags, false, 0);
 }
+```
 
+```java
 public static void startMethodTracingSampling(String tracePath, int bufferSize,
         int intervalUs) {
     VMDebug.startMethodTracing(fixTracePath(tracePath), bufferSize, 0, true, intervalUs);
@@ -508,8 +512,9 @@ flags含`kTraceCountAllocs`时，Trace创建后调用`Runtime::SetStatsEnabled(t
 
 ## 74. 第三段真实Java源码：buffer默认值与最小值
 
+源码位置：`libcore/dalvik/src/main/java/dalvik/system/VMDebug.java:234-243`。这里检查的是Java入口收到的缓冲区大小，不等于最终trace文件大小。
+
 ```java
-// libcore/dalvik/src/main/java/dalvik/system/VMDebug.java
 private static int checkBufferSize(int bufferSize) {
     if (bufferSize == 0) {
         // Default to 8MB per the documentation.

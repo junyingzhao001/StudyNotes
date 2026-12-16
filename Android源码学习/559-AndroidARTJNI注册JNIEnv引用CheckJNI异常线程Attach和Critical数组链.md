@@ -86,8 +86,9 @@ Java签名与C函数参数宽度、顺序不匹配是未定义行为，可能直
 
 ## 9. 第一段真实Java源码：`System.loadLibrary()`保留调用者ClassLoader
 
+源码位置：`libcore/ojluni/src/main/java/java/lang/System.java:1662-1665`。以下只展示Java入口；ClassLoader查找、`dlopen` 和 `JNI_OnLoad` 是后续不同层的动作。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/System.java
 @CallerSensitive
 public static void loadLibrary(String libname) {
     Runtime.getRuntime().loadLibrary0(Reflection.getCallerClass(), libname);
@@ -413,10 +414,12 @@ method ID仅选择方法元数据，虚调用是否动态分派还由`Call<Type>
 
 ## 59. 第二段真实Java源码：MessageQueue声明展示static与instance native
 
+源码位置：`frameworks/base/core/java/android/os/MessageQueue.java:69-75`。注解和行尾的 `non-static for callbacks` 注释都来自原文；这些只是方法声明，不是 native 实现。
+
 ```java
-// frameworks/base/core/java/android/os/MessageQueue.java
 private native static long nativeInit();
 private native static void nativeDestroy(long ptr);
+@UnsupportedAppUsage
 private native void nativePollOnce(long ptr, int timeoutMillis); /*non-static for callbacks*/
 private native static void nativeWake(long ptr);
 private native static boolean nativeIsPolling(long ptr);
@@ -604,11 +607,14 @@ FastNative入口只push local segment，不做Runnable→Native转换；返回�
 
 ## 86. 第三段真实Java源码：CriticalNative与FastNative声明差异
 
+下面两段分别来自`libcore/libart/src/main/java/dalvik/system/VMRuntime.java:683-684`和`libcore/libart/src/main/java/dalvik/system/VMRuntime.java:700-702`。它们之间还有`isBootClassPathOnDisk(String)`及各自的Javadoc，不是连续的两个方法声明；分开展示是为了比较注解与JNI ABI。
+
 ```java
-// libcore/libart/src/main/java/dalvik/system/VMRuntime.java
 @CriticalNative
 public static native void doNotInitializeInAot();
+```
 
+```java
 @libcore.api.CorePlatformApi
 @FastNative
 public static native boolean hasBootImageSpaces();

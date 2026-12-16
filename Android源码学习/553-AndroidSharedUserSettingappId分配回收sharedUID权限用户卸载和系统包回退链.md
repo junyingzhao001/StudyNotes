@@ -132,25 +132,32 @@ r48 的 `Process.FIRST_APPLICATION_UID` 是 10000，`LAST_APPLICATION_UID` 是 1
 
 ## 16. 第一段关键源码：分配、释放与 r48 扫描起点
 
+下面三段分别来自 `frameworks/base/services/core/java/com/android/server/pm/Settings.java:1142-1151`、`4297-4301` 和 `4304-4321`，**不是相邻方法**。把释放、更新扫描起点和再次分配分开看，才能发现前者传入绝对appId，而后者拿 `mFirstAvailableUid` 直接当数组下标。每段内部保留r48连续原文。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/Settings.java
 void removeAppIdLPw(int appId) {
     if (appId >= Process.FIRST_APPLICATION_UID) {
+        final int size = mAppIds.size();
         final int index = appId - Process.FIRST_APPLICATION_UID;
-        if (index < mAppIds.size()) mAppIds.set(index, null);
+        if (index < size) mAppIds.set(index, null);
     } else {
         mOtherAppIds.remove(appId);
     }
     setFirstAvailableUid(appId + 1);
 }
+```
 
+```java
 private void setFirstAvailableUid(int uid) {
     if (uid > mFirstAvailableUid) {
         mFirstAvailableUid = uid;
     }
 }
+```
 
+```java
 private int acquireAndRegisterNewAppIdLPw(SettingBase obj) {
+    // Let's be stupidly inefficient for now...
     final int size = mAppIds.size();
     for (int i = mFirstAvailableUid; i < size; i++) {
         if (mAppIds.get(i) == null) {
@@ -158,9 +165,12 @@ private int acquireAndRegisterNewAppIdLPw(SettingBase obj) {
             return Process.FIRST_APPLICATION_UID + i;
         }
     }
+
+    // None left?
     if (size > (Process.LAST_APPLICATION_UID - Process.FIRST_APPLICATION_UID)) {
         return -1;
     }
+
     mAppIds.add(obj);
     return Process.FIRST_APPLICATION_UID + size;
 }
@@ -316,6 +326,8 @@ shared UID 成员可能共享进程，不能让同一个 Linux UID 的运行环�
 首发 API level 大于 29 的设备遇到系统 shared UID 签名不一致可抛 `IllegalStateException`，因为继续启动会让系统身份处于不可预测状态。
 
 ## 41. 第二段关键源码：成员加入、移除与运行期稳定
+
+下方按`frameworks/base/services/core/java/com/android/server/pm/SharedUserSetting.java`的两个方法做了**删注释、合并单行的教学摘录**，不是连续逐字源码。要核对字段名、分支和锁语境，请直接打开原文件；特别注意首次成员决定的`seInfoTargetSdkVersion`只是暂存到下次开机的策略。
 
 ```java
 // frameworks/base/services/core/java/com/android/server/pm/SharedUserSetting.java
@@ -494,22 +506,42 @@ Observer 最终收到结果；observer 死亡只记录日志，不反向撤销�
 
 ## 63. 第三段关键源码：user-only 分叉
 
+以下连续摘自 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java:19277-19320`。这是“仅卸载某个用户”候选路径；只有其他用户仍安装、策略要求保留未安装包，或目标是允许按用户停用的系统包时，才在这里清目标用户状态并直接返回。否则它会把该用户的 installed 暂设回true，让下方完整删除路径有正确的广播输入。原短版把 `keepUninstalledPackage` 改名并省掉了关键注释和调试分支，不能当作逐字源码。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java
 if ((!systemApp || (flags & PackageManager.DELETE_SYSTEM_APP) != 0)
         && userId != UserHandle.USER_ALL) {
+    // The caller is asking that the package only be deleted for a single
+    // user.  To do this, we just mark its uninstalled state and delete
+    // its data. If this is a system app, we only allow this to happen if
+    // they have set the special DELETE_SYSTEM_APP which requests different
+    // semantics than normal for uninstalling system apps.
+    final boolean clearPackageStateAndReturn;
     synchronized (mLock) {
         markPackageUninstalledForUserLPw(ps, user);
         if (!systemApp) {
-            boolean keep = shouldKeepUninstalledPackageLPr(packageName);
-            if (ps.isAnyInstalled(mUserManager.getUserIds()) || keep) {
+            // Do not uninstall the APK if an app should be cached
+            boolean keepUninstalledPackage = shouldKeepUninstalledPackageLPr(packageName);
+            if (ps.isAnyInstalled(mUserManager.getUserIds()) || keepUninstalledPackage) {
+                // Other users still have this package installed, so all
+                // we need to do is clear this user's data and save that
+                // it is uninstalled.
+                if (DEBUG_REMOVE) Slog.d(TAG, "Still installed by other users");
                 clearPackageStateAndReturn = true;
             } else {
+                // We need to set it back to 'installed' so the uninstall
+                // broadcasts will be sent correctly.
+                if (DEBUG_REMOVE) Slog.d(TAG, "Not installed by other users, full delete");
                 ps.setInstalled(true, userId);
                 mSettings.writeKernelMappingLPr(ps);
                 clearPackageStateAndReturn = false;
             }
         } else {
+            // This is a system app, so we assume that the
+            // other users still have this package installed, so all
+            // we need to do is clear this user's data and save that
+            // it is uninstalled.
+            if (DEBUG_REMOVE) Slog.d(TAG, "Deleting system app");
             clearPackageStateAndReturn = true;
         }
     }

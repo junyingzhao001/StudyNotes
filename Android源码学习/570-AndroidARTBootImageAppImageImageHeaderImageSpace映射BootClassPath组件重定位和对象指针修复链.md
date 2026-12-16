@@ -123,7 +123,7 @@ Image开头的Objects section是真正由GC理解的mirror对象。ArtField、Ar
 
 ## 26. 十二个Image section完整清单
 
-顺序是Objects、ArtFields、ArtMethods、RuntimeMethods、ImTables、IMTConflictTables、DexCacheArrays、InternedStrings、ClassTable、StringReferenceOffsets、Metadata、ImageBitmap。这个顺序由`ImageHeader::ImageSections`固定，Writer创建布局与Loader消费必须一致。新增或重排section是格式变更，不能只改一端枚举。
+`ImageHeader::ImageSections`中的**编号顺序**是Objects、ArtFields、ArtMethods、RuntimeMethods、ImTables、IMTConflictTables、DexCacheArrays、InternedStrings、ClassTable、StringReferenceOffsets、Metadata、ImageBitmap，共十二项。它是`sections[]`的下标约定，**不是保证文件或内存中也按此顺序排列的地址清单**。例如枚举把RuntimeMethods列在ImTables前面，但Writer的`Bin`次序为ArtMethods、ImTables、IMTConflictTables、RuntimeMethods；最终仍要读每项`ImageSection.Offset()/Size()`确定实际位置。把编号想成“目录项序号”、offset想成“内容所在页码”更不容易混淆。Writer填表与Loader按相同编号取表必须一致；新增或重排枚举是格式变更，不能只改一端。
 
 ## 27. Objects section的边界有一个易错点
 
@@ -185,7 +185,19 @@ Header内的`image_begin_`不是文件偏移，而是Writer为Image对象图编�
 
 ## 38. `GetImageSpaceCount()`为何有特判
 
-对于App Image返回1。对于Boot primary header，若`image_begin + reservation_size == oat_file_end`，说明single-image布局只需要一个space；否则返回`component_count_`，对应multi-image中每个组件的ImageSpace。非primary的附属Image header常把component count和reservation设为0，不能独立当chunk入口读取。
+这个方法**只用于Boot Image chunk的首个Header**，不能对App Image调用后期待返回1。r48源码开头就有`DCHECK(!IsAppImage())`和`DCHECK_NE(component_count_, 0u)`；后者要求它是chunk的第一个组件。Boot single-image布局的reservation末端若恰好等于首个OAT文件末端，返回1；否则返回`component_count_`，对应multi-image布局。App Image在自己的加载流程中只有一个ImageSpace，是另一条事实，不是这个方法的返回分支。`DCHECK`在非调试构建可能不执行；即使误调用后碰巧算出1，也不能把它当成接口保证。非primary的附属Image header常把component count和reservation设为0，也不能独立当chunk入口读取。
+
+源码`art/runtime/image.cc:107-112`逐字如下，两个`DCHECK`正是这个API的适用前提：
+
+```cpp
+uint32_t ImageHeader::GetImageSpaceCount() const {
+  DCHECK(!IsAppImage());
+  DCHECK_NE(component_count_, 0u);  // Must be the header for the first component.
+  // For images compiled with --single-image, there is only one oat file. To detect
+  // that, check whether the reservation ends at the end of the first oat file.
+  return (image_begin_ + image_reservation_size_ == oat_file_end_) ? 1u : component_count_;
+}
+```
 
 ## 39. OAT地址字段是契约而非所有权
 
@@ -623,7 +635,7 @@ echo 'OK: App采用门禁、四range修复、intern重映射与失败回退已�
 
 ## 117. 本章复读后主动修正的易混表述
 
-第一，Image不是OAT机器码本身，而是对象图与native metadata快照。第二，`IsValid()`只做Header结构检查，未验证所有checksum与依赖。第三，App Image没有显式类型位，而由reservation等布局不变量识别。第四，component、chunk与space数量可以不同。第五，Image可写但以`MAP_PRIVATE`产生COW，不是共享回写文件。第六，bitmap只覆盖Objects，不负责ArtMethod等section。第七，App Image map/relocate成功仍不等于ClassLinker接管成功。第八，checksum覆盖不能粗说成整个文件所有字节。第九，Loader针对新增Boot extension只遍历托管字符串字段，StringReferenceOffsets是在ClassLinker处理现有非Boot intern冲突时另行消费。
+第一，Image不是OAT机器码本身，而是对象图与native metadata快照。第二，`IsValid()`只做Header结构检查，未验证所有checksum与依赖。第三，App Image没有显式类型位，而由reservation等布局不变量识别。第四，component、chunk与space数量可以不同；`GetImageSpaceCount()`只适用于Boot chunk首Header，不是App Image的“返回1”接口。第五，Image可写但以`MAP_PRIVATE`产生COW，不是共享回写文件。第六，bitmap只覆盖Objects，不负责ArtMethod等section；section枚举编号也不是物理地址顺序。第七，App Image map/relocate成功仍不等于ClassLinker接管成功。第八，checksum覆盖不能粗说成整个文件所有字节。第九，Loader针对新增Boot extension只遍历托管字符串字段，StringReferenceOffsets是在ClassLinker处理现有非Boot intern冲突时另行消费。
 
 ## 118. 自测题
 

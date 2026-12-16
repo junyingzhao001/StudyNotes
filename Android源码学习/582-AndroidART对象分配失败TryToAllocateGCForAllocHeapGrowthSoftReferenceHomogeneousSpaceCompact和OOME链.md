@@ -190,9 +190,20 @@ Sticky 只关注自上次 GC 后的分配区域，可能漏掉老区域垃圾；
 
 plan 可能只有一种类型；某类型也可能因前述运行条件返回 None；`next_gc_type_` 可能本就在 plan 中并被跳过。准确说法是“按候选调用并对实际运行者重试”，而非固定执行 sticky→partial→full 三连。
 
-## 39. 前几轮为何不立即清 SoftReference
+## 39. 前几轮传 `false`，但不保证保留 SoftReference
 
-普通 GC 调用把 `clear_soft_references` 设为 false，希望在常规压力下保留一部分软可达缓存。SoftReference 的合同允许 GC 在内存压力下清理，但不要求平时尽量清空；先回收普通不可达对象通常更符合缓存价值和性能。
+`AllocateInternalWithGc` 的前几轮 GC 调用把 `clear_soft_references` 传为 `false`，而最后一轮强制清理时传 `true`。这个差别表达 Heap 调用方的意图：先尝试不主动强制清空，再在分配仍失败时提高力度；**不能由 `false` 直接推断 SoftReference 一定被保留**。
+
+关键在 collector 内部。例如 `art/runtime/gc/collector/mark_sweep.cc` 有以下连续原文：
+
+```cpp
+  if (!GetCurrentIteration()->GetClearSoftReferences()) {
+    // Always clear soft references if a non-sticky collection.
+    GetCurrentIteration()->SetClearSoftReferences(GetGcType() != collector::kGcTypeSticky);
+  }
+```
+
+因此 MarkSweep 的非 sticky 收集即使收到 `false`，最终也会改为清理；`art/runtime/gc/collector/semi_space.cc` 更是无条件设为 true。第581章第100节也分析了同一边界。SoftReference 的处理要顺着“Heap 传参 → collector 调整 → ReferenceProcessor”读，不能停在调用点。
 
 ## 40. GC 都试过后，先给 heap 一个增长机会
 
@@ -559,7 +570,7 @@ JNI critical 区、显式 disable moving GC 计数或运行时内部临界状态
 
 ## 108. 常见误解二：full GC 一定让所有 SoftReference 变 null
 
-错误。是否清 soft 由单独布尔参数控制，普通 full GC 也可先 preserve 部分 white soft referent；强可达 referent 仍会存活。OOM 阶梯明确使用 `clear_soft_references=true` 的最后 plan GC，才跳过 preserve 阶段。
+错误。`full` 是 GC 覆盖范围，SoftReference 是否被清理由另一套最终标志控制；Heap 传入的布尔值还可能被 collector 改写。在本版 MarkSweep 中，非 sticky（包括 full）会清理 soft；SemiSpace 也始终设为清理。反过来，强可达的 referent 即使在清理模式下仍会存活，不能说“所有 SoftReference 对象都变 null”。OOM 阶梯最后一次 plan GC 明确传 `clear_soft_references=true`，会跳过对 white soft referent 的 preserve；但此前的 `false` 不保证它们都保留。
 
 ## 109. 常见误解三：growth limit 是一块已经提交的连续内存
 
@@ -647,7 +658,7 @@ rg -q 'new Object\[1025\]' "$TMP_DIR/frag.java"
 
 ## 117. 生成后复读：本章已主动修正的歧义
 
-复读时已把“先等并发 GC”改成“等待任意正在运行的 GC”，因为函数不限定 collector 是否并发；把“执行所有 GC 类型”改成“按 plan 调用，可能返回 None”；把“扩大 heap”改成“提高软 target”；把“清空 SoftReference”改成“跳过 preserve 并清 white referent”；把“压缩失败后抛 OOME”补成“仅 malloc allocator、配置和时间条件满足时才尝试”。
+复读时已把“先等并发 GC”改成“等待任意正在运行的 GC”，因为函数不限定 collector 是否并发；把“执行所有 GC 类型”改成“按 plan 调用，可能返回 None”；把“扩大 heap”改成“提高软 target”；把“清空 SoftReference”改成“跳过 preserve 并清 white referent”；把“压缩失败后抛 OOME”补成“仅 malloc allocator、配置和时间条件满足时才尝试”。再次核源还补明：前几轮的 `clear_soft_references=false` 是 Heap 传参，不保证 collector 最终保留 SoftReference，MarkSweep 非 sticky 和 SemiSpace 都可能改写它。
 
 ## 118. 本章仍需保留的版本边界
 

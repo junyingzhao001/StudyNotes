@@ -26,7 +26,7 @@ Java入口看`libcore/ojluni/src/main/java/java/lang/Thread.java`。JNI桥和Jav
 
 ## 6. 为什么不能把`nativePeer`当成第四个对象
 
-`nativePeer`是Java Thread里的`long`字段，值为`art::Thread*`的位模式；它是桥，不是独立资源。字段为0表示当前没有可用native peer，但还要结合`started`才能区分从未成功启动与已经终止。读取到非0也不能无锁长期使用，因为目标线程可能正在Unregister并删除该指针；ART的native方法通常持`thread_list_lock_`，或先把目标可靠挂起。
+`nativePeer`是Java Thread里的`long`字段，值为`art::Thread*`的位模式；它是桥，不是独立资源。字段为0表示当前没有可用native peer；通常还要结合`started`区分从未成功启动与已经终止，但第78节会看到创建期间存在短暂竞态，不能把这两个字段的瞬时组合当成完整历史证据。读取到非0也不能无锁长期使用，因为目标线程可能正在Unregister并删除该指针；ART的native方法通常持`thread_list_lock_`，或先把目标可靠挂起。
 
 ## 7. Java Thread中最重要的Android字段
 
@@ -67,7 +67,7 @@ sequenceDiagram
     P-->>P: pthread入口返回
 ```
 
-图里`started=true`发生在父线程的nativeCreate成功返回之后，不等待子线程完成Init。join真正依赖的是Destroy清零`nativePeer`并通知，而不是等待图中最后一行的POSIX join。
+图为了展示两条路径而把父线程的`started=true`画在子线程Init之前，**纵向排列不表示这两个线程之间有先后保证**：`pthread_create`成功后child可以先运行，甚至先退出，父线程才从`nativeCreate()`返回并写`started=true`。join真正依赖的是Destroy清零`nativePeer`并通知，而不是等待图中最后一行的POSIX join。
 
 ## 10. `Thread`构造函数有没有创建native线程
 
@@ -445,7 +445,22 @@ kWaitingForGcToComplete、kWaitingForCheckPointsToRun、kWaitingForDebuggerSend�
 
 ## 78. NEW与TERMINATED为什么需要`started`
 
-两者都可能`nativePeer==0`。nativeGetStatus先以`has_been_started ? kTerminated : kStarting`作为默认，再在thread_list_lock内尝试从nativePeer取得真实Thread；有peer就用内部状态。于是`started=false`表示NEW，成功启动后即使peer已销毁，`started=true`仍能返回TERMINATED。
+两者都可能`nativePeer==0`。`nativeGetStatus()`先以`has_been_started ? kTerminated : kStarting`作为默认，再在`thread_list_lock_`内尝试从`nativePeer`取得真实Thread；有peer就用内部状态。正常稳定状态下，`started=false + nativePeer=0`对应NEW，`started=true + nativePeer=0`对应TERMINATED。
+
+但不要把`started=false`当成“从未运行过”的绝对证明。Java的`Thread.start()`在`nativeCreate()`**返回之后**才写`started=true`；native在`pthread_create()`成功后不等待child的`run()`。若child极快结束并在Destroy中清了`nativePeer`，而父线程还未写`started=true`，第三方此刻调用`getState()`可短暂得到NEW。随后父线程写true，才会得到TERMINATED。这个边界不使`getState()`适合作同步判断；等待完成仍应使用`join()`。
+
+`art/runtime/thread.cc:891-897`的父线程成功分支逐字如下，注意只有`release()`和`return`，没有等待child完成：
+
+```cpp
+    if (pthread_create_result == 0) {
+      // pthread_create started the new thread. The child is now responsible for managing the
+      // JNIEnvExt we created.
+      // Note: we can't check for tmp_jni_env == nullptr, as that would require synchronization
+      //       between the threads.
+      child_jni_env_ext.release();  // NOLINT pthreads API.
+      return;
+    }
+```
 
 ## 79. 第三段r48真实Java：`getState()`不是同步屏障
 
@@ -709,7 +724,7 @@ echo 'OK: 请求发布、barrier兑现、Register继承、mutator独占与Resume
 
 ## 117. 本章复读后主动修正的易混表述
 
-第一，Java Thread、art::Thread与pthread创建/销毁时刻不同。第二，start成功返回只说明pthread_create成功，不证明run已开始。第三，nativePeer非0只是可定位入口，使用指针仍需ThreadList稳定性协议。第四，Android join等独立Thread.lock，native pthread是detached。第五，Thread::Attach接管当前既有pthread，不创建新pthread。第六，Thread::Current来自TLS，JNIEnv也绑定Thread。第七，ART“suspended state”是任意非kRunnable，而kSuspended只是一个枚举。第八，Java RUNNABLE会包含kNative与kSuspended。第九，置suspend flag不是停稳，barrier才确认目标响应。第十，普通checkpoint针对非runnable目标可由请求线程执行。第十一，SuspendAll等待barrier后仍需mutator exclusive。第十二，新Register线程通过suspend_all_count继承现有STW。
+第一，Java Thread、art::Thread与pthread创建/销毁时刻不同。第二，start成功返回只说明pthread_create成功，不证明run已开始；极短命child也可能先于父线程写`started=true`就结束，使`getState()`瞬时呈现NEW。第三，nativePeer非0只是可定位入口，使用指针仍需ThreadList稳定性协议。第四，Android join等独立Thread.lock，native pthread是detached。第五，Thread::Attach接管当前既有pthread，不创建新pthread。第六，Thread::Current来自TLS，JNIEnv也绑定Thread。第七，ART“suspended state”是任意非kRunnable，而kSuspended只是一个枚举。第八，Java RUNNABLE会包含kNative与kSuspended。第九，置suspend flag不是停稳，barrier才确认目标响应。第十，普通checkpoint针对非runnable目标可由请求线程执行。第十一，SuspendAll等待barrier后仍需mutator exclusive。第十二，新Register线程通过suspend_all_count继承现有STW。
 
 ## 118. 自测题
 

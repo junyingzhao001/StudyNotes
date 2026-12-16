@@ -153,15 +153,20 @@ KNEARESTNEIGHBOR固定为3；候选少于3则只用实际数量。
 
 ## 35. 关键源码：离散Grid与连续尺寸分离
 
+以下逐字摘自`packages/apps/Launcher3/src/com/android/launcher3/InvariantDeviceProfile.java`的插值方法；`points`在前文已按距离排序，`KNEARESTNEIGHBOR`决定最多取几个邻点。
+
 ```java
-GridOption closestOption = points.get(0).grid;
 DisplayOption out = new DisplayOption(closestOption);
-for (int i = 0; i < points.size() && i < 3; i++) {
-    float w = weight(...);
-    out.add(new DisplayOption().add(points.get(i)).multiply(w));
+for (int i = 0; i < points.size() && i < KNEARESTNEIGHBOR; ++i) {
+    p = points.get(i);
+    float w = weight(width, height, p.minWidthDps, p.minHeightDps, WEIGHT_POWER);
+    weights += w;
+    out.add(new DisplayOption().add(p).multiply(w));
 }
 return out.multiply(1.0f / weights);
 ```
+
+`closestOption`的赋值在这段代码之前，故此摘录展示的是“以最近Grid构造out，再按权重混合尺寸字段”，不展示排序本身。
 
 ## 36. GridOption只取最近点
 

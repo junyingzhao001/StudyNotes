@@ -4,11 +4,11 @@
 
 ## 1. 本章解决什么问题
 
-最近任务卡片上的画面何时截取？`FLAG_SECURE`为什么不会把真实内容写进快照？高/低清图是在截图时各截一次，还是落盘时缩放？Launcher拿到GraphicBuffer后怎样变成BitmapShader？横竖屏、分屏、Insets和卡片比例不一致时，矩阵又怎样旋转、裁剪并补背景？
+最近任务卡片上的画面何时截取？普通快照路径遇到`FLAG_SECURE`为什么改画主题图，安全熄屏时的临时Home快照又有什么分支例外？高/低清图是在截图时各截一次，还是落盘时缩放？Launcher拿到GraphicBuffer后怎样变成BitmapShader？横竖屏、分屏、Insets和卡片比例不一致时，矩阵又怎样旋转、裁剪并补背景？
 
 ## 2. 一句话定位
 
-system_server在Task即将完全不可见等时机捕获Task Surface，安全窗口改为只画主题色的假快照；最新对象进入WMS运行缓存并异步写入用户CE目录，Launcher按可见/快速滑动策略跨Binder取高低清TaskSnapshot，转换成ThumbnailData后用BitmapShader与PreviewPositionHelper矩阵投影到TaskView。
+system_server在Task即将完全不可见等时机捕获Task Surface；普通Task的安全窗口经mode判断改为只画主题色的假快照，安全熄屏的临时Home快照则走单独分支。普通snapshot进入WMS运行缓存并异步写入用户CE目录；Launcher按可见/快速滑动策略跨Binder取高低清TaskSnapshot，转换成ThumbnailData后用BitmapShader与PreviewPositionHelper矩阵投影到TaskView。
 
 ## 3. 先把五本账分开
 
@@ -26,15 +26,17 @@ system_server在Task即将完全不可见等时机捕获Task Surface，安全窗
 
 ```mermaid
 flowchart TD
-    EVENT["Task完全关闭 / Activity预结束 / 屏幕将熄灭"] --> MODE{"REAL / APP_THEME / NONE"}
+    EVENT["Task完全关闭 / Activity预结束 / 屏幕将熄灭"] --> HOME{"安全熄屏的临时Home?"}
+    HOME -->|"是：直接snapshotTask"| CAP
+    HOME -->|"否：普通mode选择"| MODE{"REAL / APP_THEME / NONE"}
     MODE -->|REAL| CAP["captureLayersExcluding：Task Surface，排除IME"]
     MODE -->|APP_THEME| THEME["RenderNode绘主题背景与系统栏"]
     MODE -->|NONE| END["不生成"]
     CAP --> SNAP["TaskSnapshot：GraphicBuffer + taskSize + insets + rotation"]
     THEME --> SNAP
     SNAP --> MEM["TaskSnapshotCache运行内存"]
-    SNAP --> DISK["Persister后台写proto/high.jpg/reduced.jpg"]
-    SNAP --> NOTICE["ITaskStackListener快照变化"]
+    SNAP -->|"非临时Home"| DISK["Persister后台写proto/high.jpg/reduced.jpg"]
+    SNAP -->|"非临时Home"| NOTICE["ITaskStackListener快照变化"]
     DISK --> LOAD["Launcher请求：内存优先，必要时Loader读盘"]
     MEM --> LOAD
     LOAD --> TD["ThumbnailData：Hardware Bitmap + scale"]
@@ -70,7 +72,55 @@ flowchart TD
 
 ## 13. Home快照只有一个特殊临时用途
 
-若当前用户Keyguard secure，熄屏路径允许对HOME调用`snapshotTask()`；这个snapshot只进运行缓存，不持久化、不发snapshot changed通知。解锁直达Home时可用它作starting window，使用一次后ActivityRecord会从运行缓存移除。
+若当前用户Keyguard secure，熄屏路径允许对HOME调用`snapshotTask()`；这个snapshot只进运行缓存，不持久化、不发snapshot changed通知。解锁直达Home时可用它作starting window，使用一次后ActivityRecord会从运行缓存移除。注意：此`HOME`特例在`TaskSnapshotController.java:181-202`里**绕过**`getSnapshotMode()`，不是“APP_THEME模式允许Home”。它不保证Home实际存在安全layer，但也不能假设后续Surface捕获必然屏蔽安全layer。
+
+源码位置：`frameworks/base/services/core/java/com/android/server/wm/TaskSnapshotController.java:181-202`。先看`snapshotHome`的直接捕获分支，再看普通Task才进入的三种mode；持久化与通知的跳过条件位于同方法后续第210—215行。
+
+```java
+private void snapshotTasks(ArraySet<Task> tasks, boolean allowSnapshotHome) {
+    for (int i = tasks.size() - 1; i >= 0; i--) {
+        final Task task = tasks.valueAt(i);
+        final TaskSnapshot snapshot;
+        final boolean snapshotHome = allowSnapshotHome && task.isActivityTypeHome();
+        if (snapshotHome) {
+            snapshot = snapshotTask(task);
+        } else {
+            switch (getSnapshotMode(task)) {
+                case SNAPSHOT_MODE_NONE:
+                    continue;
+                case SNAPSHOT_MODE_APP_THEME:
+                    snapshot = drawAppThemeSnapshot(task);
+                    break;
+                case SNAPSHOT_MODE_REAL:
+                    snapshot = snapshotTask(task);
+                    break;
+                default:
+                    snapshot = null;
+                    break;
+            }
+        }
+```
+
+再沿`SurfaceControl.captureLayersExcluding()`的JNI与`ScreenshotClient::captureChildLayers()`追到`frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp:5907-5920`：SurfaceFlinger先标出遍历到的可见安全layer，**非**系统调用者因此被拒绝；系统UID则可以继续渲染。源码注释明确把系统截图后避免持久化安全内容的责任放在WindowManager。下面是连续原文，不要将它误读成“此时Home必有安全layer”。
+
+```cpp
+traverseLayers([&](Layer* layer) {
+    outCapturedSecureLayers =
+            outCapturedSecureLayers || (layer->isVisible() && layer->isSecure());
+});
+
+// We allow the system server to take screenshots of secure layers for
+// use in situations like the Screen-rotation animation and place
+// the impetus on WindowManager to not persist them.
+if (outCapturedSecureLayers && !forSystem) {
+    ALOGW("FB is protected: PERMISSION_DENIED");
+    return PERMISSION_DENIED;
+}
+renderScreenImplLocked(renderArea, traverseLayers, buffer, useIdentityTransform, regionSampling,
+                       outSyncFd);
+```
+
+因此，普通Recents快照用APP_THEME避开真实像素，临时Home分支则依赖“不写CE文件、不发变化通知”等更窄的边界；运行缓存仍是内存状态，不能把“不落盘”扩写成“绝不会被任何有权限的系统路径访问”。
 
 ## 14. TV、Wear、IoT的“禁用”范围要说准确
 
@@ -90,7 +140,7 @@ flowchart TD
 
 ## 18. `FLAG_SECURE`会转为主题快照
 
-controller看top-most Activity的`shouldUseAppThemeSnapshot()`；它在Activity主动`setDisablePreviewScreenshots(true)`，或其任意Window `isSecureLocked()`时返回true。于是系统不调用真实Task layer捕获，而改画无业务内容的theme snapshot。
+普通Task的mode选择看top-most Activity的`shouldUseAppThemeSnapshot()`；它在Activity主动`setDisablePreviewScreenshots(true)`，或其任意Window `isSecureLocked()`时返回true。于是普通路径不调用真实Task layer捕获，而改画无业务内容的theme snapshot。第13节的临时Home分支不经过此mode选择；不能把这句扩展为`snapshotTasks()`所有入口都先执行安全降级。
 
 ## 19. Device Policy也属于secure判断
 
@@ -98,7 +148,7 @@ controller看top-most Activity的`shouldUseAppThemeSnapshot()`；它在Activity�
 
 ## 20. 安全降级不是返回null
 
-APP_THEME仍生成可缓存、可持久化、可跨Binder传给Launcher的TaskSnapshot，只是`isRealSnapshot=false`。Overview能显示应用背景色和系统栏装饰，既避免空白卡片，也不包含输入框、聊天内容等真实像素。
+普通APP_THEME路径仍生成可缓存、可持久化、可跨Binder传给Launcher的TaskSnapshot，只是`isRealSnapshot=false`。Overview能显示应用背景色和系统栏装饰，既避免空白卡片，也不包含输入框、聊天内容等真实像素。不要把这个结论直接套到第13节不持久化的临时Home分支。
 
 ## 21. theme snapshot具体画了什么
 
@@ -170,25 +220,31 @@ REAL路径写入当前毫秒id、top Activity component、contentInsets、orient
 
 ## 38. REAL捕获主干源码
 
+下面是`frameworks/base/services/core/java/com/android/server/wm/TaskSnapshotController.java:365-383`的连续原文。它先把Task bounds转为本地crop，按IME窗口是否存在构建排除层数组，再传给`captureLayersExcluding()`；`outTaskSize`记录的是crop原尺寸，而非捕获buffer尺寸。方法前面还有SurfaceControl为空的拒绝门，后面还有buffer为空或边长不大于1的拒绝门，不能只凭这段推断捕获成功：
+
 ```java
-task.getBounds(mTmpRect);
-mTmpRect.offsetTo(0, 0);
+        task.getBounds(mTmpRect);
+        mTmpRect.offsetTo(0, 0);
 
-final WindowState imeWindow = task.getDisplayContent().mInputMethodWindow;
-SurfaceControl[] excludeLayers = imeWindow != null
-        ? new SurfaceControl[] { imeWindow.getSurfaceControl() }
-        : new SurfaceControl[0];
-
-final SurfaceControl.ScreenshotGraphicBuffer screenshotBuffer =
-        SurfaceControl.captureLayersExcluding(task.getSurfaceControl(), mTmpRect,
-                scaleFraction, pixelFormat, excludeLayers);
-if (outTaskSize != null) {
-    outTaskSize.x = mTmpRect.width();
-    outTaskSize.y = mTmpRect.height();
-}
+        SurfaceControl[] excludeLayers;
+        final WindowState imeWindow = task.getDisplayContent().mInputMethodWindow;
+        if (imeWindow != null) {
+            excludeLayers = new SurfaceControl[1];
+            excludeLayers[0] = imeWindow.getSurfaceControl();
+        } else {
+            excludeLayers = new SurfaceControl[0];
+        }
+        final SurfaceControl.ScreenshotGraphicBuffer screenshotBuffer =
+                SurfaceControl.captureLayersExcluding(
+                        task.getSurfaceControl(), mTmpRect, scaleFraction,
+                        pixelFormat, excludeLayers);
+        if (outTaskSize != null) {
+            outTaskSize.x = mTmpRect.width();
+            outTaskSize.y = mTmpRect.height();
+        }
 ```
 
-这里同时展示了三个关键点：Task本地crop、IME排除、原Task尺寸与缩放buffer分账。
+这里同时展示了三个关键点：Task本地crop、IME排除、原Task尺寸与缩放buffer分账。原来的三元表达式只是教学改写，并非r48源码；现在保留真实`if/else`，便于直接按行追踪。
 
 ## 39. 成功后按“缓存→持久化→通知”处理
 
@@ -216,7 +272,7 @@ snapshotTasks取得TaskSnapshot后若buffer width或height为0，调用`buffer.d
 
 ## 45. 安全、类型与状态的选择树
 
-安全优先级可以这样读：先由入口决定是否允许处理；Task activity type不是standard/undefined/assistant就NONE；允许类型中，top Activity禁预览或存在secure/策略禁截Window就APP_THEME；其余才尝试REAL；REAL任一可见性、leash、rotation或buffer门失败时返回null，不会自动再降级画theme。
+这里应先分流入口：安全熄屏且`allowSnapshotHome`为true的Home任务直接调用`snapshotTask()`，不进入`getSnapshotMode()`；其余任务才按type选NONE或继续检查top Activity——禁预览、secure或策略禁截则APP_THEME，否则尝试REAL。REAL的可见性、leash、rotation或buffer门失败时返回null，不会自动再降级画theme。这个选择树描述Java层调用路径；底层SurfaceFlinger允许系统UID捕获遍历到的secure layer，因此必须把“是否有安全layer”“是否捕获成功”“是否只留内存、未写盘”分开判断，不能从`getSnapshotMode()`一个分支推断最终像素与传播范围。
 
 ## 46. WMS运行缓存不是Bitmap LruCache
 
@@ -329,22 +385,35 @@ Persister拿到的buffer已经按highResScale捕获；要得到相对原Task为l
 
 ## 70. proto原子、整份快照却不是单事务
 
+下面两段分别摘自`frameworks/base/services/core/java/com/android/server/wm/TaskSnapshotPersister.java`的`writeProto()`与`writeBuffer()`，并非同一个连续代码块：
+
 ```java
-final AtomicFile atomicFile = new AtomicFile(getProtoFile(mTaskId, mUserId));
+final byte[] bytes = TaskSnapshotProto.toByteArray(proto);
+final File file = getProtoFile(mTaskId, mUserId);
+final AtomicFile atomicFile = new AtomicFile(file);
 FileOutputStream fos = null;
 try {
     fos = atomicFile.startWrite();
-    fos.write(TaskSnapshotProto.toByteArray(proto));
+    fos.write(bytes);
     atomicFile.finishWrite(fos);
 } catch (IOException e) {
     atomicFile.failWrite(fos);
+    Slog.e(TAG, "Unable to open " + file + " for persisting. " + e);
     return false;
 }
+return true;
+```
 
-FileOutputStream image = new FileOutputStream(
-        getHighResolutionBitmapFile(mTaskId, mUserId));
-swBitmap.compress(JPEG, 95, image);
-image.close();
+```java
+final File file = getHighResolutionBitmapFile(mTaskId, mUserId);
+try {
+    FileOutputStream fos = new FileOutputStream(file);
+    swBitmap.compress(JPEG, QUALITY, fos);
+    fos.close();
+} catch (IOException e) {
+    Slog.e(TAG, "Unable to open " + file + " for persisting.", e);
+    return false;
+}
 ```
 
 只有proto单文件使用AtomicFile；high/low JPEG是普通覆盖写，三者没有共同commit点。
@@ -498,23 +567,17 @@ delta=0时，snapshot Insets与当前DeviceProfile Insets逐边取min；delta非
 
 snapshot Insets按Task/窗口坐标保存，buffer可能按high或low scale缩小；先乘`thumbnailData.scale`才转成bitmap像素。随后整个Bitmap还要乘thumbnailScale映射到卡片坐标，两个乘法属于不同坐标边界。
 
-```java
-final float thumbnailWidth = thumbnailPosition.width()
-        - (thumbnailInsets.left + thumbnailInsets.right) * thumbnailData.scale;
-final float thumbnailHeight = thumbnailPosition.height()
-        - (thumbnailInsets.top + thumbnailInsets.bottom) * thumbnailData.scale;
+以下只摘`packages/apps/Launcher3/quickstep/recents_ui_overrides/src/com/android/quickstep/views/TaskThumbnailView.java`中连续的尺寸计算段：
 
-final boolean supportsRotation = !dp.isMultiWindowMode
-        && thumbnailData.windowingMode == WINDOWING_MODE_FULLSCREEN;
-final boolean orientationDifferent = isOrientationChange(deltaRotate)
-        && supportsRotation;
-final float thumbnailScale = orientationDifferent
-        ? canvasWidth / thumbnailHeight
-        : canvasWidth / thumbnailWidth;
-mMatrix.postScale(thumbnailScale, thumbnailScale);
+```java
+float scale = thumbnailData.scale;
+final float thumbnailWidth = thumbnailPosition.width()
+        - (thumbnailInsets.left + thumbnailInsets.right) * scale;
+final float thumbnailHeight = thumbnailPosition.height()
+        - (thumbnailInsets.top + thumbnailInsets.bottom) * scale;
 ```
 
-这段里`thumbnailData.scale`先做Task坐标→bitmap坐标，`thumbnailScale`后做bitmap坐标→View坐标。
+这里`thumbnailData.scale`先做Task坐标→bitmap坐标。后续代码才计算`thumbnailScale`并调用`mMatrix.postScale`做bitmap坐标→View坐标；其中`canvasWidth == 0`会把`thumbnailScale`设为0，不能把这两个阶段拼接成一段看似逐字的代码。
 
 ## 104. 只有fullscreen且非多窗口才允许旋转旧图
 
@@ -566,7 +629,7 @@ REAL capture的format形参被SurfaceControl硬编码RGBA覆盖；TaskSnapshot i
 
 ## 116. 本章最常见的七个误解
 
-snapshot不是普通View截图；secure不是返回null而是theme图；low图不是另截一帧；high标志不保证1:1像素；WMS cache不是3项LRU；Launcher拿到low请求可能仍得到high；BitmapShader CLAMP不会自动帮你正确补短图。七条分别对应七层真实代码。
+snapshot不是普通View截图；普通Task的secure mode选择通常给theme图而非直接返回null，但安全熄屏临时Home绕过该mode；low图不是另截一帧；high标志不保证1:1像素；WMS cache不是3项LRU；Launcher拿到low请求可能仍得到high；BitmapShader CLAMP不会自动帮你正确补短图。不要把普通Task的安全降级画成所有入口共享的一道门。
 
 ## 117. 一个完整数值例子
 

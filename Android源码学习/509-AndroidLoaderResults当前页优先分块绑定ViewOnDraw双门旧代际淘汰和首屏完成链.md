@@ -54,6 +54,20 @@ workspaceItems、appWidgets和orderedScreenIds均为新集合，为绑定冻结�
 
 三份集合与lastBindId一起取得，避免成员集合跨不同模型时点。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/model/BaseLoaderResults.java`，`bindWorkspace`）：
+
+```java
+synchronized (mBgDataModel) {
+    workspaceItems.addAll(mBgDataModel.workspaceItems);
+    appWidgets.addAll(mBgDataModel.appWidgets);
+    orderedScreenIds.addAll(mBgDataModel.collectWorkspaceScreens());
+    mBgDataModel.lastBindId++;
+    mMyBindingId = mBgDataModel.lastBindId;
+}
+```
+
+新建的是集合容器，里面的ItemInfo仍是原对象引用；所以它冻结成员列表，不是深拷贝模型。
+
 ## 10. 这是浅复制
 
 ItemInfo和LauncherAppWidgetInfo对象不克隆；后台字段变化仍可能被已排队任务观察。

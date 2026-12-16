@@ -81,8 +81,7 @@ Scrim收到All Apps vertical progress：1表示All Apps在下方，0表示到顶
 ```java
 protected void updateColors() {
     mCurrentFlatColor = mProgress >= 1 ? 0 : setColorAlphaBound(
-            mEndFlatColor,
-            Math.round((1 - mProgress) * mEndFlatColorAlpha));
+            mEndFlatColor, Math.round((1 - mProgress) * mEndFlatColorAlpha));
 }
 ```
 

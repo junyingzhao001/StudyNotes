@@ -432,7 +432,8 @@ flowchart LR
     L --> M[OAT/VDEX映射释放]
     B --> N[GC FinishGC之后]
     N --> O[找出loader weak已清的SharedLibrary]
-    O --> P[锁外JNI_OnUnload与dlclose]
+    O --> P[锁外JNI_OnUnload，再销毁SharedLibrary]
+    P --> Q[析构时调用CloseNativeLibrary]
 ```
 
 ## 88. OatFile为何可能为同一文件建立多个映射实例
@@ -455,9 +456,26 @@ JavaVMExt先在`jni_libraries_lock_`内找出死亡loader对应库并从map eras
 
 Heap在GC完成`FinishGC`、释放GC相关锁并处理必要引用队列后，才以ScopedObjectAccess调用`UnloadNativeLibraries()`。`JNI_OnUnload`可能分配对象或进入Runtime，不能在collector仍持关键锁、marking协议未结束时运行。因此weak已清只是候选信号，外部回调必须等安全完成点。
 
-## 93. `dlclose`也不保证物理页立刻完全消失
+## 93. `CloseNativeLibrary`不等于映射立即消失
 
-删除SharedLibrary最终释放其handle，但系统动态链接器可能因其他引用、依赖库共享或平台策略保留映射/页缓存。ART保证的是自己这条loader所有权记录被清理并调用卸载协议，不能把任意RSS变化写成语言层承诺。验证应结合JNI_OnUnload日志、maps和引用计数背景。
+`UnloadNativeLibraries()`锁外调用`JNI_OnUnload`，随后`delete SharedLibrary`。析构函数并非直接写死`dlclose()`：它删除loader的JNI weak global ref，再调用`android::CloseNativeLibrary(handle_, needs_native_bridge_, &error_msg)`；失败时只记warning。`art/libnativeloader/native_loader.cpp:201-215`说明该接口在Native Bridge分支调用`NativeBridgeUnloadLibrary()`，否则才调用`dlclose()`。所以图里不应无条件写成`dlclose`。即使关闭成功，系统动态链接器也可能因其他引用、依赖库共享或平台策略保留映射/页缓存。ART这里完成的是自身库记录的移除和关闭调用，不能把任意RSS下降写成语言层承诺。验证应结合`JNI_OnUnload`日志、关闭错误日志、maps与其他引用背景。
+
+`art/runtime/jni/java_vm_ext.cc:87-98`中的析构函数逐字如下；特别留意返回false时的warning分支：
+
+```cpp
+  ~SharedLibrary() {
+    Thread* self = Thread::Current();
+    if (self != nullptr) {
+      self->GetJniEnv()->DeleteWeakGlobalRef(class_loader_);
+    }
+
+    char* error_msg = nullptr;
+    if (!android::CloseNativeLibrary(handle_, needs_native_bridge_, &error_msg)) {
+      LOG(WARNING) << "Error while unloading native library \"" << path_ << "\": " << error_msg;
+      android::NativeLoaderFreeErrorMessage(error_msg);
+    }
+  }
+```
 
 ## 94. 一个可操作的“不能卸载”排查顺序
 
@@ -617,7 +635,7 @@ echo 'OK: 解释器cache清空、DEX注册门禁、OAT注销和锁外JNI_OnUnloa
 
 ## 117. 本章复读后主动修正的易混表述
 
-第一，ClassTable对Class的强保活只在活ClassLoader被扫描时成立，不是全局永久root。第二，Sticky GC会保守保活loader，不能说每次GC都可卸载。第三，JIT root table按loader生死处理Class，而String因strong intern只更新移动地址。第四，GC只部分清解释器cache，DEX可能unmap前才全量checkpoint清空。第五，LinearAlloc析构把arena归池，不保证即时RSS下降。第六，ClassLinker清理不直接unmap OAT/VDEX。第七，native库卸载在`FinishGC`后且锁外调用JNI_OnUnload。第八，App Image在r48可能持续保活相应Class。第九，`RemoveMethodsIn()`内部“持有classlinker锁”的注释与同版本调用代码、锁注解不一致，本章采用后两者并明确记录这个源码漂移。
+第一，ClassTable对Class的强保活只在活ClassLoader被扫描时成立，不是全局永久root。第二，Sticky GC会保守保活loader，不能说每次GC都可卸载。第三，JIT root table按loader生死处理Class，而String因strong intern只更新移动地址。第四，GC只部分清解释器cache，DEX可能unmap前才全量checkpoint清空。第五，LinearAlloc析构把arena归池，不保证即时RSS下降。第六，ClassLinker清理不直接unmap OAT/VDEX。第七，native库卸载在`FinishGC`后且锁外调用JNI_OnUnload；之后由SharedLibrary析构调用`CloseNativeLibrary`，不能无条件简写为`dlclose`或保证成功。第八，App Image在r48可能持续保活相应Class。第九，`RemoveMethodsIn()`内部“持有classlinker锁”的注释与同版本调用代码、锁注解不一致，本章采用后两者并明确记录这个源码漂移。
 
 ## 118. 自测题
 

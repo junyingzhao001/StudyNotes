@@ -41,11 +41,11 @@ flowchart TD
 
 ## 6. INSTANCE保存的是什么
 
-源码声明：
+源码声明（`packages/apps/Launcher3/src/com/android/launcher3/LauncherAppState.java:53-54`）：
 
 ```java
-public static final MainThreadInitializedObject<LauncherAppState> INSTANCE =
-        new MainThreadInitializedObject<>(LauncherAppState::new);
+    public static final MainThreadInitializedObject<LauncherAppState> INSTANCE =
+            new MainThreadInitializedObject<>(LauncherAppState::new);
 ```
 
 静态字段保存的是延迟初始化容器，真正LauncherAppState直到第一次`get(context)`才出现。
@@ -335,9 +335,32 @@ IDP.apply先`mConfigMonitor.unregister()`，再new ConfigMonitor，然后通知l
 
 onConfigChanged比较旧新path；不同就`IconShape.init(context)`，同时设置CHANGE_FLAG_ICON_PARAMS。AppState再清Factory池，形成上游形状与下游缓存两段更新。
 
-## 75. AppState拥有五个可关闭句柄
+## 75. 终止时是六类注销、一个回调槽清空
 
-ModelChangeReceiver、LauncherApps callback、InstallSessionTracker、CalendarChangeTracker、UserChangeListener与NotificationDotsObserver构成主要注销清单；其中Receiver和LauncherApps没有SafeCloseable字段，但onTerminate显式处理。
+对照`packages/apps/Launcher3/src/com/android/launcher3/LauncherAppState.java:159-178`，`onTerminate()`分别处理ModelChangeReceiver、LauncherApps callback、InstallSessionTracker、CalendarChangeTracker、UserChangeListener、NotificationDotsObserver六类注册；其中只有Calendar与User的字段类型是`SafeCloseable`，不能统称“五个可关闭句柄”。此外还把CustomWidgetManager的唯一回调槽设为null，但**没有注销它向PluginManager注册的listener**。关键连续源码是：
+
+```java
+    public void onTerminate() {
+        if (mModelChangeReceiver != null) {
+            mContext.unregisterReceiver(mModelChangeReceiver);
+        }
+        mContext.getSystemService(LauncherApps.class).unregisterCallback(mModel);
+        if (mInstallSessionTracker != null) {
+            mInstallSessionTracker.unregister();
+        }
+        if (mCalendarChangeTracker != null) {
+            mCalendarChangeTracker.close();
+        }
+        if (mUserChangeListener != null) {
+            mUserChangeListener.close();
+        }
+        CustomWidgetManager.INSTANCE.get(mContext).setWidgetRefreshCallback(null);
+
+        if (mNotificationDotsObserver != null) {
+            mNotificationDotsObserver.unregister();
+        }
+    }
+```
 
 ## 76. onTerminate先注销普通广播
 

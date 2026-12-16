@@ -80,23 +80,39 @@ Android 11仍支持旧式shared UID。恢复权限状态时，PMS会合并同一
 
 ## 16. 请求Intent被显式锁到PermissionController
 
-```java
-public final void requestPermissions(String[] permissions, int requestCode) {
-    if (mHasCurrentPermissionsRequest) {
-        onRequestPermissionsResult(requestCode, new String[0], new int[0]);
-        return;
-    }
-    Intent intent = getPackageManager().buildRequestPermissionsIntent(permissions);
-    startActivityForResult(REQUEST_PERMISSIONS_WHO_PREFIX, intent, requestCode, null);
-    mHasCurrentPermissionsRequest = true;
-}
+这其实是两个不同类的完整方法，不能连成一段可编译源码。第一段是`frameworks/base/core/java/android/app/Activity.java:5208-5221`：它先拒绝负requestCode，已有请求时记录警告并用空数组回调，然后才构造Intent、启动结果Activity并立起“请求中”标志。
 
-public Intent buildRequestPermissionsIntent(String[] permissions) {
-    Intent intent = new Intent(ACTION_REQUEST_PERMISSIONS);
-    intent.putExtra(EXTRA_REQUEST_PERMISSIONS_NAMES, permissions);
-    intent.setPackage(getPermissionControllerPackageName());
-    return intent;
-}
+```java
+    public final void requestPermissions(@NonNull String[] permissions, int requestCode) {
+        if (requestCode < 0) {
+            throw new IllegalArgumentException("requestCode should be >= 0");
+        }
+        if (mHasCurrentPermissionsRequest) {
+            Log.w(TAG, "Can request only one set of permissions at a time");
+            // Dispatch the callback with empty arrays which means a cancellation.
+            onRequestPermissionsResult(requestCode, new String[0], new int[0]);
+            return;
+        }
+        Intent intent = getPackageManager().buildRequestPermissionsIntent(permissions);
+        startActivityForResult(REQUEST_PERMISSIONS_WHO_PREFIX, intent, requestCode, null);
+        mHasCurrentPermissionsRequest = true;
+    }
+```
+
+第二段是`frameworks/base/core/java/android/content/pm/PackageManager.java:4763-4773`：数组为空或null先抛异常，之后创建action、保存权限名，再把Intent限定到当前PermissionController包。
+
+```java
+    @NonNull
+    @UnsupportedAppUsage
+    public Intent buildRequestPermissionsIntent(@NonNull String[] permissions) {
+        if (ArrayUtils.isEmpty(permissions)) {
+           throw new IllegalArgumentException("permission cannot be null or empty");
+        }
+        Intent intent = new Intent(ACTION_REQUEST_PERMISSIONS);
+        intent.putExtra(EXTRA_REQUEST_PERMISSIONS_NAMES, permissions);
+        intent.setPackage(getPermissionControllerPackageName());
+        return intent;
+    }
 ```
 
 关键不是隐式action本身，而是`setPackage()`：平台解析出的PermissionController包被钉死，普通应用不能注册同名action劫持授权对话框。
@@ -227,6 +243,8 @@ PMS先确认调用UID确实属于所问包、权限当前未授予，并检查SY
 
 ## 48. 用户选择先改Group模型，再持久化
 
+以下是从`packages/apps/PermissionController/src/com/android/permissioncontroller/permission/ui/GrantPermissionsActivity.java`抽取的**流程示意**，省略了`GroupState.STATE_UNKNOWN`前置检查与两侧的结果统计，不是逐字可编译源码。真正调用还受`groupState != null && groupState.mGroup != null`约束。
+
 ```java
 if (granted) {
     if (isOneTime) {
@@ -344,28 +362,41 @@ AppPermissionGroup写入的是raw mode；AppOps服务在真正note数据交付�
 
 “仅限这一次”当下仍是真正grant前台runtime permission，并把非后台项标为`FLAG_PERMISSION_ONE_TIME`；后台组被撤销。它不是每次API调用临时签发一枚token。会话超时后由另一条异步链重新revoke。
 
-## 70. 一次性会话以UID重要性为时钟
+## 70. UID重要性决定计时状态，墙上时间决定到期点
+
+以下逐字摘自`frameworks/base/services/core/java/com/android/server/pm/permission/OneTimePermissionUserManager.java`的gone分支；延迟期内若UID重新活跃，会重新检查重要性，而不是无条件撤销：
 
 ```java
 if (importance > IMPORTANCE_CACHED) {
+    // Delay revocation in case app is restarting
     mHandler.postDelayed(() -> {
         int imp = mActivityManager.getUidImportance(mUid);
-        if (imp > IMPORTANCE_CACHED) onPackageInactiveLocked();
+        if (imp > IMPORTANCE_CACHED) {
+            onPackageInactiveLocked();
+        } else {
+            if (DEBUG) {
+                Log.d(LOG_TAG, "No longer gone after delayed revocation. "
+                        + "Rechecking for " + mPackageName + " (" + mUid + ").");
+            }
+            onImportanceChanged(mUid, imp);
+        }
     }, mToken, getKilledDelayMillis());
     return;
 }
-if (importance > mImportanceToResetTimer) {
-    if (mTimerStart == TIMER_INACTIVE) {
-        mTimerStart = System.currentTimeMillis();
-    }
-} else {
-    mTimerStart = TIMER_INACTIVE;
-}
-if (importance > mImportanceToKeepSessionAlive) setAlarmLocked();
-else cancelAlarmLocked();
 ```
 
-这里两个threshold不同：开始/重置计时看FOREGROUND，是否允许Alarm真正到期看FOREGROUND_SERVICE；进程彻底gone则走默认5秒宽限的快速路径。
+后续才分别比较`mImportanceToResetTimer`和`mImportanceToKeepSessionAlive`：开始/重置计时与Alarm是否设置不是同一个阈值。真正的起点是`System.currentTimeMillis()`写入`mTimerStart`，Alarm目标是`mTimerStart + mTimeout`；UID重要性只是切换状态的输入，并非逐秒走动的“时钟”。进程gone走默认5秒宽限的快速路径，但宽限期内重新活跃会改走`onImportanceChanged()`，不能写成“计时一到必撤销”。
+
+把`AppPermissionGroup.java`传入的两个默认阈值（FOREGROUND=100，FOREGROUND_SERVICE=125）与本管理器的CACHED=400放在一起，可手算四种状态。数值越大代表越不重要；“后台”并非单一状态：
+
+| 当前UID importance | `mTimerStart` | Alarm／到期动作 |
+| --- | --- | --- |
+| ≤100（前台） | 清成`TIMER_INACTIVE` | 取消Alarm；下次离开前台重新起算 |
+| 101—125（前台服务等） | 首次离开前台时记录墙上时间 | 取消Alarm；时间可以继续过去，但会话暂保活 |
+| 126—400（含cached） | 保留首次离开前台的起点 | 安排`起点 + timeout`的Alarm；若期限已过，立即进入到期回调 |
+| >400（gone） | 不靠上述一分钟Alarm决定 | 另走默认5秒延迟；到点再读UID importance，仍gone才结束会话 |
+
+这里的“立即”指调用到期处理逻辑，并不保证应用权限位、AppOp及进程状态在同一瞬间全已完成更新。若从前台服务停留两分钟后变成cached，不会重新获得完整一分钟；若在gone宽限内回来，也不是无条件保留，而是按回来的importance重新计算。
 
 ## 71. 一次性默认超时是一分钟但可配置
 
@@ -409,7 +440,7 @@ Group最终调用PackageManager revoke；PMS做关键写盘并异步kill UID。P
 
 ## 81. stop会话不会触发撤权回调
 
-`stopPackageOneTimeSession()`移除listener并cancel Alarm，但不调用session timeout。它通常发生在用户改为长期授权或包内已无one-time grant时。停止计时和撤销权限是两件不同操作，不能把stop当成revoke。
+`stopPackageOneTimeSession()`移除listener并cancel Alarm，本身不调用session timeout。它通常发生在用户改为长期授权或包内已无one-time grant时。停止计时和撤销权限是两件不同操作，不能把stop当成revoke。还有一个并发边界：如果`onPackageInactiveLocked()`已经把无token的到期通知`post`到Handler，再调用stop并不能取消那条已排队通知；通知到PermissionController后仍会重新检查实际带ONE_TIME标志的Group，不能仅凭“stop已调用”判断后续绝无回调。
 
 ## 82. shared UID是一次性权限的难点
 
@@ -590,7 +621,7 @@ sed -n '130,390p' frameworks/base/services/core/java/com/android/server/pm/permi
 sed -n '600,650p' packages/apps/PermissionController/src/com/android/permissioncontroller/permission/service/PermissionControllerServiceImpl.java
 ```
 
-画四条时序：前台→后台一分钟、前台→前台服务两分钟→cached、进程gone后3秒重启、进程gone后6秒不回。标出timer start、Alarm是否存在、何时回调以及是否kill UID。
+画四条时序：前台→cached持续一分钟、前台→前台服务两分钟→cached、进程gone后3秒重启、进程gone后6秒不回。标出timer start、Alarm是否存在、何时仅排队到期通知、何时可能改grant/AppOp以及是否异步kill UID。第一条的“一分钟”是默认配置值；不要把cached和前台服务笼统合称为“后台”。
 
 ## 115. macOS只读练习四：比较Auto Revoke与Role保护
 

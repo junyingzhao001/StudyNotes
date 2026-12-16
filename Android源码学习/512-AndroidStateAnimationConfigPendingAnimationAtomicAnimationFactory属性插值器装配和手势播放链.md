@@ -111,7 +111,7 @@ Handler面对同一接口写属性：NO_ANIM直接set，PendingAnimation则创�
 
 ## 25. 相同终值会跳过Animator
 
-setFloat、setInt与setViewAlpha在当前值已等于目标时直接return，减少空动画和属性写入。
+setFloat、setInt与setViewAlpha在当前值已等于目标时直接return，减少空动画和属性写入。这里有个容易漏看的边界：动画版`setViewAlpha()`若alpha已相等，连`AlphaUpdateListener`都不会挂上，因此不会顺手修正一个原本就不匹配的visibility；即时版`NO_ANIM_PROPERTY_SETTER.setViewAlpha()`则会设置alpha并调用`updateVisibility()`。
 
 ## 26. Float直接比较有边界
 
@@ -159,11 +159,11 @@ buildAnim时才add mProgressAnimator，注释意图是让frame callback在其他
 
 ## 37. buildAnim会补dummy
 
-若没有任何AnimHolder，就加入0→1 ValueAnimator，保证总duration与start/end监听仍能发生。
+`buildAnim()`先把待加入的逐帧progress animator并入`mAnimHolders`，**此后**如果集合仍为空，才加入0→1的dummy ValueAnimator，保证总duration与start/end监听仍能发生。调用`buildAnim()`之前集合为空，并不足以断言最后一定补dummy。
 
 ## 38. 空动画也会等待duration
 
-因此“所有属性已是终值”不等于立即完成；若走动画路径，dummy仍可能让状态转换按时长收口。
+因此“所有属性已是终值”不等于立即完成；若没有属性动画也没有逐帧progress animator，dummy会让动画路径按时长收口；若有progress animator，它自己占据集合并承担这条时间轴。
 
 ## 39. buildAnim返回同一mAnim
 
@@ -171,11 +171,22 @@ buildAnim时才add mProgressAnimator，注释意图是让frame callback在其他
 
 ## 40. 关键源码：空集合占位
 
+下面是`packages/apps/Launcher3/src/com/android/launcher3/anim/PendingAnimation.java:144-156`的完整连续方法，注意两个`if`的先后顺序：
+
 ```java
-if (mAnimHolders.isEmpty()) {
-    add(ValueAnimator.ofFloat(0, 1).setDuration(mDuration));
-}
-return mAnim;
+    public AnimatorSet buildAnim() {
+        // Add progress animation to the end, so that frame callback is called after all the other
+        // animation update.
+        if (mProgressAnimator != null) {
+            add(mProgressAnimator);
+            mProgressAnimator = null;
+        }
+        if (mAnimHolders.isEmpty()) {
+            // Add a dummy animation to that the duration is respected
+            add(ValueAnimator.ofFloat(0, 1).setDuration(mDuration));
+        }
+        return mAnim;
+    }
 ```
 
 ## 41. addListener直接挂根AnimatorSet
@@ -382,9 +393,12 @@ Factory构建一次Workspace spring测duration并缓存，config.duration取原�
 
 ## 87. 关键源码：Factory可改时长
 
+以下逐字摘自`packages/apps/Launcher3/quickstep/recents_ui_overrides/src/com/android/launcher3/uioverrides/states/QuickstepAtomicAnimationFactory.java`的`HINT_STATE → NORMAL`分支：
+
 ```java
 if (mHintToNormalDuration == -1) {
-    ValueAnimator va = getSpringScaleAnimator(...);
+    ValueAnimator va = getSpringScaleAnimator(mActivity, mActivity.getWorkspace(),
+            toState.getWorkspaceScaleAndTranslation(mActivity).scale);
     mHintToNormalDuration = (int) va.getDuration();
 }
 config.duration = Math.max(config.duration, mHintToNormalDuration);

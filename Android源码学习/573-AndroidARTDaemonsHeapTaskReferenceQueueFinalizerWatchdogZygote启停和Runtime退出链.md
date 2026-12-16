@@ -408,7 +408,17 @@ Watchdog第一次工作时通过`VMRuntime.getFinalizerTimeoutMs()`读取ART Run
 
 ## 74. 为什么使用`System.nanoTime()`
 
-源码要求按单调时间测量，并说明处理器不运行时不计，避免用户修改墙上时钟导致误报。`sleepForNanos`循环计算剩余时间并向上取整到毫秒，处理虚假提前唤醒和interrupt；只有总elapsed达到目标才返回true。
+Watchdog不能用`currentTimeMillis()`测超时，因为用户或系统校时会跳变墙上时钟；它用`System.nanoTime()`计算单调时间差。`Daemons.java`注释说“processor isn't running时不计”，但**不能把这句话理解成FinalizerDaemon线程被调度走、或调用`Thread.sleep()`时暂停计时**：本地r48的`System.nanoTime()`用Linux `CLOCK_MONOTONIC`，不是线程CPU时间钟；普通线程睡眠和调度等待仍计入elapsed。系统挂起与线程没拿到CPU也不是同一现象。`sleepForNanos()`循环计算剩余时间并向上取整到毫秒，处理提前唤醒和interrupt；只有单调时间差达到目标才返回true。
+
+实现锚点`libcore/ojluni/src/main/native/System.c:254-258`逐字如下。它让我们能区分“使用单调钟”与“只统计线程实际执行时间”：
+
+```c
+static jlong System_nanoTime() {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+```
 
 ## 75. 超时判断为什么要同时看两个条件
 
@@ -668,7 +678,7 @@ echo 'OK: fork前同步停、父子恢复、DestroyJavaVM与Runtime逆序拆除�
 
 ## 117. 本章复读后主动修正的易混表述
 
-第一，r48是四个受管Daemon，不另有第五个Java HeapWorker。第二，latch只证明Thread进入run，且PRE/POST各是一次性门闩。第三，TaskProcessor Stop不是丢任务，而是忽略未来target立即排空。第四，r48 cleared Reference默认在FinishGC后同步执行Java add，ClearedReferenceTask不一定由HeapTaskDaemon跑。第五，ReferenceQueueDaemon负责交接并直接运行Cleaner，不决定可达性，也没有Cleaner watchdog。第六，FinalizerReference以zombie保活，普通finalize异常只log，超时才走诊断和uncaught链。第七，runFinalization用sentinel等待已入链对象，不主动GC。第八，Zygote no-thread flag、每次preFork stop和Runtime shutdown是三层机制。第九，普通Android进程结束通常不走完整Runtime析构；exitWithoutCleanup从当前native代码看只控制onExit，不应扩大解释成跳过当前Java Runtime.exit中的全部hooks。
+第一，r48是四个受管Daemon，不另有第五个Java HeapWorker。第二，latch只证明Thread进入run，且PRE/POST各是一次性门闩。第三，TaskProcessor Stop不是丢任务，而是忽略未来target立即排空。第四，r48 cleared Reference默认在FinishGC后同步执行Java add，ClearedReferenceTask不一定由HeapTaskDaemon跑。第五，ReferenceQueueDaemon负责交接并直接运行Cleaner，不决定可达性，也没有Cleaner watchdog。第六，FinalizerReference以zombie保活，普通finalize异常只log，超时才走诊断和uncaught链。第七，runFinalization用sentinel等待已入链对象，不主动GC。第八，Watchdog的`System.nanoTime()`是`CLOCK_MONOTONIC`时间差，不是只累计FinalizerDaemon占用CPU的时间。第九，Zygote no-thread flag、每次preFork stop和Runtime shutdown是三层机制。第十，普通Android进程结束通常不走完整Runtime析构；exitWithoutCleanup从当前native代码看只控制onExit，不应扩大解释成跳过当前Java Runtime.exit中的全部hooks。
 
 ## 118. 自测题
 

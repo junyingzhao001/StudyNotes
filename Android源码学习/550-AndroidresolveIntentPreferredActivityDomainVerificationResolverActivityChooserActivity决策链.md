@@ -72,23 +72,37 @@ size为1时`chooseBestActivity()`立即返回`query.get(0)`，不再查Preferred
 
 ## 14. 第一段关键源码：多候选的总开关
 
+以下连续摘自 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java:6649-6676` 的 `chooseBestActivity()` 前半段。代码框在查询首选项后截止，外层 `else if (N > 1)` 还没有闭合；后面仍会检查instant app、browser集合、`RESOLVE_NON_RESOLVER_ONLY` 并可能合成ResolverActivity。原简写把这些分支藏在中文行内注释里，容易误认成完整方法。
+
 ```java
-if (N == 1) {
-    return query.get(0);
-} else if (N > 1) {
-    ResolveInfo r0 = query.get(0);
-    ResolveInfo r1 = query.get(1);
-    if (r0.priority != r1.priority
-            || r0.preferredOrder != r1.preferredOrder
-            || r0.isDefault != r1.isDefault) {
+if (query != null) {
+    final int N = query.size();
+    if (N == 1) {
         return query.get(0);
-    }
-    ResolveInfo ri = findPreferredActivityNotLocked(
-            intent, resolvedType, flags, query, r0.priority,
-            true, false, debug, userId, queryMayBeFiltered);
-    if (ri != null) return ri;
-    // 后续处理 instant/browser，最后可能合成 ResolverActivity
-}
+    } else if (N > 1) {
+        final boolean debug = ((intent.getFlags() & Intent.FLAG_DEBUG_LOG_RESOLUTION) != 0);
+        // If there is more than one activity with the same priority,
+        // then let the user decide between them.
+        ResolveInfo r0 = query.get(0);
+        ResolveInfo r1 = query.get(1);
+        if (DEBUG_INTENT_MATCHING || debug) {
+            Slog.v(TAG, r0.activityInfo.name + "=" + r0.priority + " vs "
+                    + r1.activityInfo.name + "=" + r1.priority);
+        }
+        // If the first activity has a higher priority, or a different
+        // default, then it is always desirable to pick it.
+        if (r0.priority != r1.priority
+                || r0.preferredOrder != r1.preferredOrder
+                || r0.isDefault != r1.isDefault) {
+            return query.get(0);
+        }
+        // If we have saved a preference for a preferred activity for
+        // this Intent, use that.
+        ResolveInfo ri = findPreferredActivityNotLocked(intent, resolvedType,
+                flags, query, r0.priority, true, false, debug, userId, queryMayBeFiltered);
+        if (ri != null) {
+            return ri;
+        }
 ```
 
 这里传入的`priority`参数在r48的`findPreferredActivityNotLocked()`实现中没有被实际读取，是保留下来的接口形状；真正校验的是候选最大match类别、always标记和候选集合。
@@ -295,19 +309,31 @@ PMS可查询parent profile候选，计算其中非通用browser App的最佳veri
 
 ## 61. 第二段关键源码：domain列表的关键决策
 
+以下是`frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java`中候选集合选择的连续原文；保留完整状态常量名和`preferredOrder`循环，便于直接回源：
+
 ```java
+// First try to add the "always" resolution(s) for the current user, if any
 if (alwaysList.size() > 0) {
     result.addAll(alwaysList);
 } else {
+    // Add all undefined apps as we want them to appear in the disambiguation dialog.
     result.addAll(undefinedList);
-    if (xpDomainInfo != null
-            && xpDomainInfo.bestDomainVerificationStatus != STATUS_NEVER) {
+    // Maybe add one for the other profile.
+    if (xpDomainInfo != null && (
+            xpDomainInfo.bestDomainVerificationStatus
+            != INTENT_FILTER_DOMAIN_VERIFICATION_STATUS_NEVER)) {
         result.add(xpDomainInfo.resolveInfo);
     }
     includeBrowser = true;
 }
+
+// The presence of any 'always ask' alternatives means we'll also offer browsers.
+// If there were 'always' entries their preferred order has been set, so we also
+// back that off to make the alternatives equivalent
 if (alwaysAskList.size() > 0) {
-    for (ResolveInfo i : result) i.preferredOrder = 0;
+    for (ResolveInfo i : result) {
+        i.preferredOrder = 0;
+    }
     result.addAll(alwaysAskList);
     includeBrowser = true;
 }
@@ -506,12 +532,13 @@ r48还可根据Activity metadata找到`ChooserTargetService`并绑定，要求�
 
 ## 103. 第三段关键源码：Direct Share安全例外
 
+下面四行连续摘自 `frameworks/base/core/java/com/android/internal/app/chooser/SelectableTargetInfo.java:242-245`。`ignoreTargetSecurity` 只在ChooserTarget的来源包与目标包相同且来源信息存在时为true；实际启动仍由 `startAsCallerImpl()` 完成。
+
 ```java
 final boolean ignoreTargetSecurity = mSourceInfo != null
         && mSourceInfo.getResolvedComponentName().getPackageName()
         .equals(mChooserTarget.getComponentName().getPackageName());
-return activity.startAsCallerImpl(
-        intent, options, ignoreTargetSecurity, userId);
+return activity.startAsCallerImpl(intent, options, ignoreTargetSecurity, userId);
 ```
 
 安全边界是“提供者包与目标包相同”，不是“ChooserTarget看起来可信”或“用户点了就放行”。最终permission token还把跳板能启动的能力绑定到原Chooser会话。

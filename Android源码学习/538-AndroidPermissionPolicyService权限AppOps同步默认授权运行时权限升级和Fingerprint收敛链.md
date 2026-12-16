@@ -115,8 +115,12 @@ PMS仍定义权限、验证grant/revoke调用者、保存`PermissionsState`并�
 
 ## 25. 用户启动关键源码
 
+以下摘自 `PermissionPolicyService.onStartUser()`；保留源码中的用户ID注解与调试日志。调试日志不改变权限状态，但方法顺序说明“初始化回调”并不早于默认授权和AppOps同步。
+
 ```java
-public void onStartUser(int userId) {
+public void onStartUser(@UserIdInt int userId) {
+    if (DEBUG) Slog.i(LOG_TAG, "onStartUser(" + userId + ")");
+
     if (isStarted(userId)) {
         return;
     }
@@ -124,6 +128,7 @@ public void onStartUser(int userId) {
     grantOrUpgradeDefaultRuntimePermissionsIfNeeded(userId);
 
     final OnInitializedCallback callback;
+
     synchronized (mLock) {
         mIsStarted.put(userId, true);
         callback = mOnInitializedCallback;
@@ -257,7 +262,34 @@ r48公开`setMode(package)`路径本身不调用`updatePermissionRevokedCompat()
 
 ## 50. 为什么设置UID mode后还复查raw mode
 
-策略写完UID mode，再用目标包查询`unsafeCheckOpRaw()`。若结果仍不是目标值，说明旧package mode等覆盖妨碍了有效结果，代码把该package mode恢复成op默认值。它只在检测到冲突时清理，不是无条件删除所有包级历史。
+策略写完UID mode，再用目标包查询`unsafeCheckOpRaw()`。若结果仍不是目标值，代码会尝试把该package mode恢复成op默认值；“尝试清包级覆盖”是实现意图，**不能仅凭raw不相等反证一定存在包级覆盖**。在`AppOpsService.checkOperationUnchecked()`里，挂起限制和其他AppOp restriction先于UID/package override检查，已经可能让raw结果成为`MODE_IGNORED`：
+
+下面逐字摘自`frameworks/base/services/core/java/com/android/server/appop/AppOpsService.java:2925-2944`。注意UID override若存在会先于package mode返回；目标mode等于默认值、UID override被移除后，原有package mode才可能重新露出：
+
+```java
+if (isOpRestrictedDueToSuspend(code, packageName, uid)) {
+    return AppOpsManager.MODE_IGNORED;
+}
+synchronized (this) {
+    if (isOpRestrictedLocked(uid, code, packageName, bypass)) {
+        return AppOpsManager.MODE_IGNORED;
+    }
+    code = AppOpsManager.opToSwitch(code);
+    UidState uidState = getUidStateLocked(uid, false);
+    if (uidState != null && uidState.opModes != null
+            && uidState.opModes.indexOfKey(code) >= 0) {
+        final int rawMode = uidState.opModes.get(code);
+        return raw ? rawMode : uidState.evalMode(code, rawMode);
+    }
+    Op op = getOpLocked(code, uid, packageName, null, bypass, false);
+    if (op == null) {
+        return AppOpsManager.opToDefaultMode(code);
+    }
+    return raw ? op.mode : op.evalMode();
+}
+```
+
+因此“第一次写UID mode后raw仍不等于目标”有至少两类解释：目标恰是默认mode、删除UID override后露出了旧package mode；或者外层restriction仍在生效。前者清包级mode可能收敛，后者清它未必改变raw结果。排障要分别看UID/package记录与restriction，不把一次复查当成修复成功的确认。
 
 ## 51. 目标mode等于默认值也要小心
 
@@ -285,7 +317,26 @@ grant bit不变但清/设REVOKED_COMPAT、APPLY_RESTRICTION、restriction exempt
 
 ## 57. 清理同时复位UID mode和package mode
 
-若raw mode不等于该op默认值，代码对UID写默认，再对每个包写默认。这样移除旧UID override，也移除某包残留override。使用PermissionPolicy内部接口会忽略自身callback，避免清理动作再次排自己。
+只有某个`APPOP` permission在同UID所有包的requested-permission并集中都不存在，才进入清理。随后**逐包**调用`unsafeCheckOpRawNoThrow()`；仅当前包的raw mode不等默认时，才对UID和**当前包**各写一次默认mode。并非无条件遍历所有包写默认，更不是一次原子批处理。若raw不等默认源于外层restriction，写默认也未必让查询结果变为默认。源码的条件如下，摘自`frameworks/base/services/core/java/com/android/server/policy/PermissionPolicyService.java:548-561`：
+
+```java
+if (!requestedPermissions.contains(appOpPermission)) {
+    final int appOpCode = AppOpsManager.permissionToOpCode(appOpPermission);
+    final int defaultAppOpMode = AppOpsManager.opToDefaultMode(appOpCode);
+    for (String packageName : packageNames) {
+        final int appOpMode = appOpsManager.unsafeCheckOpRawNoThrow(appOpCode, uid,
+                packageName);
+        if (appOpMode != defaultAppOpMode) {
+            appOpsManagerInternal.setUidModeFromPermissionPolicy(appOpCode, uid,
+                    defaultAppOpMode, mAppOpsCallback);
+            appOpsManagerInternal.setModeFromPermissionPolicy(appOpCode, uid,
+                    packageName, defaultAppOpMode, mAppOpsCallback);
+        }
+    }
+}
+```
+
+这里的`mAppOpsCallback`是策略自己的回调，传给内部写接口后会被该次mode通知排除，避免清理动作立刻再排自己；其他消费者仍可能看到变化。
 
 ## 58. 清理不是遍历所有AppOps
 
@@ -312,7 +363,7 @@ sequenceDiagram
 
 ## 60. 遇到震荡先找“谁在写”
 
-Policy内部写不会回调自己；若日志仍反复切mode，通常还有Settings、DevicePolicy、shell、存储策略或OEM服务在外部写UID/package mode，进而修改REVOKED_COMPAT或触发重算。应同时记录调用路径、UID mode、package mode和permission flags，而不是只抓最后一次AppOps日志。
+Policy内部写不会回调自己；若日志仍反复切mode，通常还有Settings、DevicePolicy、shell、存储策略或OEM服务在外部写UID/package mode，进而修改REVOKED_COMPAT或触发重算。另要排查挂起/用户限制等外层restriction：它们可让raw检查在读到UID/package mode前就返回ignored，表现成“刚写了UID仍没变”。应同时记录调用路径、UID mode、package mode、restriction和permission flags，而不是只抓最后一次AppOps日志。
 
 ## 61. PermissionPolicyInternal还有Activity兼容门
 
@@ -578,7 +629,7 @@ sed -n '1,315p' frameworks/base/services/core/java/com/android/server/policy/Sof
 sed -n '2190,2440p' frameworks/base/services/core/java/com/android/server/appop/AppOpsService.java
 ```
 
-为同UID两个包构造：前台位置grant/后台deny、另包前后台都grant、一个REVOKED_COMPAT、一个hard restricted、READ_EXTERNAL_STORAGE legacy op已allowed。列出四张待改表，按uid+op优先级算最终mode，并说明策略内部写与外部普通setUidMode对REVOKED_COMPAT的不同影响。
+为同UID两个包构造：前台位置grant/后台deny、另包前后台都grant、一个REVOKED_COMPAT、一个hard restricted、READ_EXTERNAL_STORAGE legacy op已allowed。列出四张待改表，按uid+op优先级算最终mode，并说明策略内部写与外部普通setUidMode对REVOKED_COMPAT的不同影响。再给一个包加AppOp restriction：区分同步器希望写入的UID mode与`unsafeCheckOpRaw()`实际返回值，指出为什么写入后复查仍可不相等。
 
 ## 114. macOS只读练习三：核对默认授权来源与flags
 
@@ -604,7 +655,7 @@ sed -n '550,590p' packages/apps/PermissionController/src/com/android/permissionc
 
 ## 116. 推荐的只读排障顺序
 
-先记录userId、完整UID、shared UID所有包与targetSdk；再看permission grant及REVIEW_REQUIRED/REVOKED_COMPAT/APPLY_RESTRICTION/豁免flags；分别看UID mode、package mode和raw mode；检查用户是否initialized及是否有pending package sync；升级问题再看runtimePermissionsVersion、保存fingerprint、当前Build fingerprint和PermissionController versionCode；默认授权最后定位包资格、handler来源、factory/current声明与XML例外。
+先记录userId、完整UID、shared UID所有包与targetSdk；再看permission grant及REVIEW_REQUIRED/REVOKED_COMPAT/APPLY_RESTRICTION/豁免flags；分别看UID mode、package mode、挂起/其他AppOp restriction和raw mode；检查用户是否initialized及是否有pending package sync；升级问题再看runtimePermissionsVersion、保存fingerprint、当前Build fingerprint和PermissionController versionCode；默认授权最后定位包资格、handler来源、factory/current声明与XML例外。
 
 ## 117. 推荐断点链
 

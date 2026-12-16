@@ -116,11 +116,12 @@ Request把allowed network types、allow roaming、allow metered及requires charg
 
 ## 25. 第一段关键源码：Request只插入任务
 
-源码：`frameworks/base/core/java/android/app/DownloadManager.java`
+下面两段分别来自 `frameworks/base/core/java/android/app/DownloadManager.java:810-846` 的 `Request.toContentValues()` 和同文件 `1117-1122` 的 `DownloadManager.enqueue()`。它们相隔三百多行，**不是同一方法的连续源码**。前者只组装参数，后者才向Provider插入任务行；请求头、标题、MIME与可见性字段也会进入这张表。
 
 ```java
 ContentValues toContentValues(String packageName) {
     ContentValues values = new ContentValues();
+    assert mUri != null;
     values.put(Downloads.Impl.COLUMN_URI, mUri.toString());
     values.put(Downloads.Impl.COLUMN_IS_PUBLIC_API, true);
     values.put(Downloads.Impl.COLUMN_NOTIFICATION_PACKAGE, packageName);
@@ -134,22 +135,39 @@ ContentValues toContentValues(String packageName) {
         values.put(Downloads.Impl.COLUMN_DESTINATION,
                 Downloads.Impl.DESTINATION_CACHE_PARTITION_PURGEABLE);
     }
+    // is the file supposed to be media-scannable?
+    values.put(Downloads.Impl.COLUMN_MEDIA_SCANNED, (mScannable) ? SCANNABLE_VALUE_YES :
+            SCANNABLE_VALUE_NO);
+
+    if (!mRequestHeaders.isEmpty()) {
+        encodeHttpHeaders(values);
+    }
+
+    putIfNonNull(values, Downloads.Impl.COLUMN_TITLE, mTitle);
+    putIfNonNull(values, Downloads.Impl.COLUMN_DESCRIPTION, mDescription);
+    putIfNonNull(values, Downloads.Impl.COLUMN_MIME_TYPE, mMimeType);
+
     values.put(Downloads.Impl.COLUMN_VISIBILITY, mNotificationVisibility);
     values.put(Downloads.Impl.COLUMN_ALLOWED_NETWORK_TYPES, mAllowedNetworkTypes);
     values.put(Downloads.Impl.COLUMN_ALLOW_ROAMING, mRoamingAllowed);
     values.put(Downloads.Impl.COLUMN_ALLOW_METERED, mMeteredAllowed);
     values.put(Downloads.Impl.COLUMN_FLAGS, mFlags);
-    return values;
-}
+    values.put(Downloads.Impl.COLUMN_IS_VISIBLE_IN_DOWNLOADS_UI, mIsVisibleInDownloadsUi);
 
-public long enqueue(Request request) {
-    ContentValues values = request.toContentValues(mPackageName);
-    Uri downloadUri = mResolver.insert(Downloads.Impl.CONTENT_URI, values);
-    return Long.parseLong(downloadUri.getLastPathSegment());
+    return values;
 }
 ```
 
-这段没有网络连接；返回的是数据库row ID。
+```java
+public long enqueue(Request request) {
+    ContentValues values = request.toContentValues(mPackageName);
+    Uri downloadUri = mResolver.insert(Downloads.Impl.CONTENT_URI, values);
+    long id = Long.parseLong(downloadUri.getLastPathSegment());
+    return id;
+}
+```
+
+这两段都没有网络连接。`enqueue()`返回的是Provider插入后URI末尾的数据库row ID；它没有等待JobScheduler接受任务，更没有等待HTTP下载完成。`assert mUri != null` 是Java断言，不应把它误讲成所有运行配置下都会抛出的参数校验；Request构造阶段还有自己的输入检查。
 
 ## 26. checkInsertPermissions为何复制一份values
 
@@ -265,32 +283,70 @@ Job停止时从active map移除，设置线程volatile shutdown flag，并立即
 
 ## 54. 第二段关键源码：约束调度与进度持久化
 
-源码：`packages/providers/DownloadProvider/src/com/android/providers/downloads/Helpers.java`与`DownloadThread.java`
+下面三段依次来自 `packages/providers/DownloadProvider/src/com/android/providers/downloads/Helpers.java:158-165`、同文件 `180-211`，以及 `packages/providers/DownloadProvider/src/com/android/providers/downloads/DownloadThread.java:769-780`。它们是**三个分开的连续摘录**，中间省略了Helpers对通知可见任务设置前台优先级、对失败重试设置最小延迟的分支；最后一段属于下载线程，不是Job构建方法的一部分。
 
 ```java
 final int jobId = (int) info.mId;
 scheduler.cancel(jobId);
+
+// Skip scheduling if download is paused or finished
 if (!info.isReadyToSchedule()) return false;
 
 final JobInfo.Builder builder = new JobInfo.Builder(jobId,
         new ComponentName(context, DownloadJobService.class));
+```
+
+```java
+// We always require a network, but the type of network might be further
+// restricted based on download request or user override
 builder.setRequiredNetworkType(info.getRequiredNetworkType(info.mTotalBytes));
+
 if ((info.mFlags & FLAG_REQUIRES_CHARGING) != 0) {
     builder.setRequiresCharging(true);
 }
-scheduler.scheduleAsPackage(builder.build(), packageName, UserHandle.myUserId(), TAG);
+if ((info.mFlags & FLAG_REQUIRES_DEVICE_IDLE) != 0) {
+    builder.setRequiresDeviceIdle(true);
+}
 
-// DownloadThread.updateProgress()
-if (bytesDelta > Constants.MIN_PROGRESS_STEP
-        && timeDelta > Constants.MIN_PROGRESS_TIME) {
+// Provide estimated network size, when possible
+if (info.mTotalBytes > 0) {
+    if (info.mCurrentBytes > 0 && !TextUtils.isEmpty(info.mETag)) {
+        // If we're resuming an in-progress download, we only need to
+        // download the remaining bytes.
+        builder.setEstimatedNetworkBytes(info.mTotalBytes - info.mCurrentBytes,
+                JobInfo.NETWORK_BYTES_UNKNOWN);
+    } else {
+        builder.setEstimatedNetworkBytes(info.mTotalBytes, JobInfo.NETWORK_BYTES_UNKNOWN);
+    }
+}
+
+// If package name was filtered during insert (probably due to being
+// invalid), blame based on the requesting UID instead
+String packageName = info.mPackage;
+if (packageName == null) {
+    packageName = context.getPackageManager().getPackagesForUid(info.mUid)[0];
+}
+
+scheduler.scheduleAsPackage(builder.build(), packageName, UserHandle.myUserId(), TAG);
+return true;
+```
+
+```java
+final long bytesDelta = currentBytes - mLastUpdateBytes;
+final long timeDelta = now - mLastUpdateTime;
+if (bytesDelta > Constants.MIN_PROGRESS_STEP && timeDelta > Constants.MIN_PROGRESS_TIME) {
+    // fsync() to ensure that current progress has been flushed to disk,
+    // so we can always resume based on latest database information.
     outFd.sync();
+
     mInfoDelta.writeToDatabaseOrThrow();
+
     mLastUpdateBytes = currentBytes;
     mLastUpdateTime = now;
 }
 ```
 
-先`fsync`再写current bytes，是为了让断点续传的数据库进度不领先磁盘。
+Job构建并非只取网络类型：可见通知会提升优先级，失败重试可能有最小延迟，请求可要求充电/idle，已知总量还可告诉JobScheduler预计剩余流量。`scheduleAsPackage()`是提交调度，并不是下载线程已启动。线程满足“新增字节和时间都超过阈值”时先`fsync`再写current bytes，是为了让断点续传的数据库进度不领先磁盘；最终完成还有独立的状态写入路径。
 
 ## 55. 线程一开始写RUNNING
 
@@ -417,15 +473,23 @@ cache类destination运行时在`filesDir`，成功目标在`cacheDir`；线程�
 
 ## 82. completion update驱动后续副作用
 
-finally中Delta落库，DownloadProvider同进程update识别终态后对外部可见文件更新/扫描MediaStore，并调用`sendIntentIfRequested()`；随后JobService做最终通知刷新和jobFinished。
+finally中Delta落库；DownloadProvider的update按新的状态计算`isCompleting`，并在目标文件路径非null、destination属于外部/FILE_URI/非DownloadManager已完成下载且对用户可见等条件下尝试更新/扫描MediaStore。`isCompleting`为真时，另调用`sendIntentIfRequested()`；随后JobService做最终通知刷新和jobFinished。这里的“完成”是**状态机结束**，不等于下载成功（下一节拆开），而扫描门禁与完成广播门禁也不是同一个条件。
 
-## 83. MediaStore只在完成后正式同步
+## 83. MediaStore同步等终态，但终态不等于成功
 
-update路径明确说明：以DATA列插入pending不会被MediaProvider尊重，因此未完成下载不插/更新MediaStore；终态时先以size 0迫使扫描，再保存`mediastore_uri`与兼容`mediaprovider_uri`并标记scanned。
+update路径明确说明：以DATA列插入pending不会被MediaProvider尊重，因此未完成下载不在这条分支插/更新MediaStore；进入`isStatusCompleted(info.mStatus)`分支时先以size 0迫使扫描，再尝试保存`mediastore_uri`与兼容`mediaprovider_uri`并标记scanned。`frameworks/base/core/java/android/provider/Downloads.java:613-615`的连续原文是：
+
+```java
+public static boolean isStatusCompleted(int status) {
+    return (status >= 200 && status < 300) || (status >= 400 && status < 600);
+}
+```
+
+所以`STATUS_SUCCESS=200`会命中，**4xx/5xx终结错误也会命中这个状态判断**；pending/running/waiting等未满足该表达式的状态不会走这条扫描分支。但这只是内层判断，不是扫描已经发生。普通`DownloadThread.finalizeDestination()`遇到error时会尝试删除本地文件，随后把`mInfoDelta.mFileName`置为null；即使物理`delete()`返回false，数据库路径通常也已清空，于是上层update会先落到`info.mFileName == null`分支，**不会因状态是4xx/5xx就必然扫描**。只有其他路径留下非null文件名，且destination和可见性等门禁也满足，才可能进一步走扫描。不能把MediaStore扫描尝试当作下载成功的证据，也不能反过来声称每个错误终态都会新增媒体行。
 
 ## 84. DownloadProvider与MediaStore不是共同事务
 
-文件完成、downloads.db更新、MediaStore insert/update/scan依次发生。扫描失败时下载仍可能SUCCESS，后台MediaScanTriggerJob和idle过程负责后续收敛；数据库字段是线索，不是跨provider原子提交证明。
+下载线程的文件处理、downloads.db状态更新、条件满足时的MediaStore insert/update/scan依次发生。扫描失败时下载仍可能SUCCESS，后台MediaScanTriggerJob和idle过程负责后续收敛；错误终态即使物理文件残留，也不能仅凭残留推断扫描，因为`finalizeDestination()`通常已经清空数据库文件名。数据库字段是线索，不是跨provider原子提交证明。
 
 ## 85. 完成广播只定向请求包
 
@@ -523,21 +587,25 @@ raw交给FileSystemProvider；msf/msd转MediaStore URI；数字ID转DownloadMana
 
 源码：`packages/providers/DownloadProvider/src/com/android/providers/downloads/DownloadStorageProvider.java`
 
+以下只对应`queryChildDocuments()`的根目录分支；若`parentDocId`已经指向MediaStore Download目录，前面会走另一条分支，不能把三源聚合套到所有查询。
+
 ```java
 if (manage) {
-    cursor = mDm.query(new DownloadManager.Query()
-            .setOnlyIncludeVisibleInDownloadsUi(true));
+    cursor = mDm.query(
+            new DownloadManager.Query().setOnlyIncludeVisibleInDownloadsUi(true));
 } else {
-    cursor = mDm.query(new DownloadManager.Query()
-            .setOnlyIncludeVisibleInDownloadsUi(true)
-            .setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL));
+    cursor = mDm.query(
+            new DownloadManager.Query().setOnlyIncludeVisibleInDownloadsUi(true)
+                    .setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL));
 }
 final Set<String> filePaths = new HashSet<>();
 while (cursor.moveToNext()) {
-    includeDownloadFromCursor(result, cursor, filePaths, null);
+    includeDownloadFromCursor(result, cursor, filePaths, null /* queryArgs */);
 }
-includeDownloadsFromMediaStore(result, null, filePaths, notificationUris,
-        null, NO_LIMIT, manage);
+notificationUris.add(cursor.getNotificationUri());
+includeDownloadsFromMediaStore(result, null /* queryArgs */,
+        filePaths, notificationUris,
+        null /* parentId */, NO_LIMIT, manage);
 includeFilesFromSharedStorage(result, filePaths, null);
 ```
 
@@ -601,9 +669,12 @@ rg -n -C 7 'Range|If-Match|HTTP_PARTIAL|mCurrentBytes|outFd.sync|writeToDatabase
   packages/providers/DownloadProvider/src/com/android/providers/downloads/DownloadThread.java
 rg -n 'BUFFER_SIZE|MIN_PROGRESS_STEP|MIN_PROGRESS_TIME|MAX_RETRIES|MAX_REDIRECTS|RETRY_FIRST_DELAY' \
   packages/providers/DownloadProvider/src/com/android/providers/downloads/Constants.java
+rg -n -C 5 'isStatusCompleted|updateMediaProvider|triggerMediaScan|finalizeDestination' \
+  frameworks/base/core/java/android/provider/Downloads.java \
+  packages/providers/DownloadProvider/src/com/android/providers/downloads/{DownloadProvider,DownloadThread}.java
 ```
 
-重点回答为何resume不只是加一个Range header，以及数据库current bytes为何不能先于fsync。
+重点回答为何resume不只是加一个Range header、数据库current bytes为何不能先于fsync；再比较SUCCESS与4xx/5xx错误对`isStatusCompleted()`的结果，追`finalizeDestination()`清空错误文件名的时点，并找出MediaStore扫描还有哪些外层门禁。
 
 ## 115. macOS只读练习四：验证SAF三源聚合
 
@@ -640,7 +711,7 @@ rg -n -C 5 'buildViewIntent|buildDocumentUri|FLAG_GRANT_READ_URI_PERMISSION|EXTR
 
 ## 119. 生成后复读修正记录
 
-复读时重点修正：第一，enqueue只插行而非开始下载；第二，owner靠动态all_downloads单项grant而非ACCESS_ALL；第三，服务端会重算scannable/visible；第四，addCompletedDownload覆盖传入MIME且没有注释所称路径去重；第五，Job ID会从long截成int；第六，已SUCCESS竞态直接return漏显式jobFinished；第七，跨host redirect未重算cleartext许可；第八，DESTINATION_EXTERNAL的mkdir成功条件反而抛错；第九，FILE_ERROR实际列入retryable，与类注释不符；第十，cache成功rename失败仍可SUCCESS；第十一，MediaScanTriggerJob停止flag未重置；第十二，raw目录注释与实现不符；第十三，PARTIAL与“是否隐藏lastModified”的判断并不一致；第十四，DownloadsCursor重复close可破坏静态计数；第十五，文件、downloads.db、MediaStore、通知与grant均无共同事务。
+复读时重点修正：第一，enqueue只插行而非开始下载；第二，owner靠动态all_downloads单项grant而非ACCESS_ALL；第三，服务端会重算scannable/visible；第四，addCompletedDownload覆盖传入MIME且没有注释所称路径去重；第五，Job ID会从long截成int；第六，已SUCCESS竞态直接return漏显式jobFinished；第七，跨host redirect未重算cleartext许可；第八，DESTINATION_EXTERNAL的mkdir成功条件反而抛错；第九，FILE_ERROR实际列入retryable，与类注释不符；第十，cache成功rename失败仍可SUCCESS；第十一，MediaScanTriggerJob停止flag未重置；第十二，raw目录注释与实现不符；第十三，PARTIAL与“是否隐藏lastModified”的判断并不一致；第十四，DownloadsCursor重复close可破坏静态计数；第十五，文件、downloads.db、MediaStore、通知与grant均无共同事务；第十六，`isStatusCompleted()`包含2xx和4xx/5xx，但普通error收尾清空文件名，不能由状态谓词直接推断MediaStore扫描。
 
 ## 120. 本章小结与下一章入口
 

@@ -158,42 +158,45 @@ primary volume加`FLAG_ADVANCED`；当前可写才加`FLAG_SUPPORTS_CREATE`；�
 
 源码：`frameworks/base/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java`
 
+下面是`updateVolumesLocked()`中两处不连续的原样摘录。进入它们之前，循环已排除未挂载可读或不属于当前用户的卷，并按`TYPE_EMULATED`、`TYPE_PUBLIC`、`TYPE_STUB`选择`rootId`、`title`和`storageUuid`；不要把两段误认成完整方法。
+
+先看rootId的校验和登记：
+
 ```java
-for (VolumeInfo volume : volumes) {
-    if (!volume.isMountedReadable() || volume.getMountUserId() != userId) continue;
+if (TextUtils.isEmpty(rootId)) {
+    Log.d(TAG, "Missing UUID for " + volume.getId() + "; skipping");
+    continue;
+}
+if (mRoots.containsKey(rootId)) {
+    Log.w(TAG, "Duplicate UUID " + rootId + " for " + volume.getId() + "; skipping");
+    continue;
+}
 
-    final String rootId;
-    if (volume.getType() == VolumeInfo.TYPE_EMULATED) {
-        rootId = ROOT_ID_PRIMARY_EMULATED;
-        // title/storageUuid分支省略
-    } else if (volume.getType() == VolumeInfo.TYPE_PUBLIC
-            || volume.getType() == VolumeInfo.TYPE_STUB) {
-        rootId = volume.getFsUuid();
-        // title/storageUuid赋值省略
-    } else {
-        continue;
-    }
+final RootInfo root = new RootInfo();
+mRoots.put(rootId, root);
+```
 
-    final RootInfo root = new RootInfo();
-    mRoots.put(rootId, root);
-    root.rootId = rootId;
-    root.flags = Root.FLAG_LOCAL_ONLY
-            | Root.FLAG_SUPPORTS_SEARCH
-            | Root.FLAG_SUPPORTS_IS_CHILD;
-    if (volume.isMountedWritable()) {
-        root.flags |= Root.FLAG_SUPPORTS_CREATE;
-    }
-    if (volume.isVisibleForRead(userId)) {
-        root.visiblePath = volume.getPathForUser(userId);
-    } else {
-        root.visiblePath = null;
-    }
-    root.path = volume.getInternalPathForUser(userId);
+再看路径和根文档ID的落地；中间还会按磁盘类型、是否主卷等补充能力位：
+
+```java
+root.title = title;
+if (volume.getType() == VolumeInfo.TYPE_PUBLIC) {
+    root.flags |= Root.FLAG_HAS_SETTINGS;
+}
+if (volume.isVisibleForRead(userId)) {
+    root.visiblePath = volume.getPathForUser(userId);
+} else {
+    root.visiblePath = null;
+}
+root.path = volume.getInternalPathForUser(userId);
+try {
     root.docId = getDocIdForFile(root.path);
+} catch (FileNotFoundException e) {
+    throw new IllegalStateException(e);
 }
 ```
 
-这段应读成“先过滤卷，再给能力，最后建立两种路径和root文档标识”，而不是简单的“枚举`/storage`目录”。
+所以应读成“筛选卷→确定身份与能力→保存visible/internal两套路径→生成root文档ID”，而不是简单的“枚举`/storage`目录”。`rootId`为空或重复会跳过；`root.docId`生成失败则转为`IllegalStateException`，不是静默留下一个无ID的root。
 
 ## 37. docId的私有语法
 
@@ -229,7 +232,7 @@ for (VolumeInfo volume : volumes) {
 
 ## 45. getPathFromDocId只去掉一个尾斜杠
 
-冒号后的字符串为空则直接返回；最后一个字符是`/`时仅裁掉这一枚。测试只覆盖普通路径、一个尾斜杠和空路径，不能据此声称所有畸形docId都已被充分验证。
+冒号后的字符串为空则直接返回；最后一个字符是`/`时仅裁掉这一枚。测试只覆盖普通路径、一个尾斜杠和空路径，不能据此声称所有畸形docId都已被充分验证。尤其要看**谁调用它**：本类生产代码只在`shouldBlockFromTree()`判定root、Download、Android目录时使用这个辅助方法；`buildFile()`另行直接截取冒号后的原始字符串，**不会先调用`getPathFromDocId()`做尾斜杠规范化**。不要把“tree选择过滤时使用的路径文本”和“实际构造File的路径文本”混作同一步。
 
 ## 46. buildFile在r48忽略visible参数
 
@@ -238,6 +241,8 @@ for (VolumeInfo volume : volumes) {
 ## 47. internal/visible双路径不能按调用名推导
 
 父类变量`beforeVisibleFile`、`visibleFileBefore`看似与普通file不同，在本版本ExternalStorageProvider中却可能指向同一路径。只有visiblePath为null时二者又都回退internal path；`onDocIdChanged()`所谓“touch visible path”也会受同一行为影响，它只是对解析结果做`Os.access(F_OK)`并忽略异常。必须把字段、参数名和实际表达式分三层阅读。
+
+用**示意路径**手算一次往返（不是设备上的真实挂载路径）：某root的`path=/mnt/internal/X`、`visiblePath=/storage/X`，输入`/mnt/internal/X/DCIM/a.jpg`。`getDocIdForFile()`先匹配internal，得`rootId:DCIM/a.jpg`；之后`getFileForDocId(docId, false)`和`getFileForDocId(docId, true)`都会因`visiblePath`非null而构造`/storage/X/DCIM/a.jpg`。两条路径可能映射同一底层对象，但**字符串路径不会原样往返**。若visiblePath为空，两个反向调用才都会回退internal path。这个例子解释了为何不能从`visible`形参或`getDocIdForFile()`的匹配顺序推导反向解析路径。
 
 ## 48. 根目录缺失时会尝试mkdirs
 
@@ -249,7 +254,7 @@ for (VolumeInfo volume : volumes) {
 
 ## 50. buildFile本身没有canonical containment
 
-它直接`new File(target, path)`，没有在此处canonicalize后检查仍位于root下。安全不能归功于这个方法本身，而来自上游URI grant、DocumentsProvider的tree enforcement以及`isChildDocument()`等组合。
+它直接`new File(target, path)`，其中`path`是原始docId的冒号后字符串，不经第45节的辅助裁尾斜杠；这里也没有canonicalize后检查仍位于root下。安全不能归功于这个方法本身，而需结合上游URI grant、DocumentsProvider的tree enforcement及`isChildDocument()`等具体调用边界分别分析；尤其不要说`buildFile()`自己做了canonical包含校验。
 
 ## 51. tree URI进入provider时还有第二道门
 
@@ -291,8 +296,11 @@ ExternalStorageProvider先解析child，根文件优先visiblePath，否则path�
 
 源码：`frameworks/base/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java`
 
+这两个方法在同一文件的不同位置，分别摘录，不能把它们当作一个连续的源码片段。找最具体root时，`visible`确实控制使用哪套根路径：
+
 ```java
 private RootInfo getMostSpecificRootForPath(String path, boolean visible) {
+    // Find the most-specific root path
     RootInfo mostSpecificRoot = null;
     String mostSpecificPath = null;
     synchronized (mRootsLock) {
@@ -309,16 +317,26 @@ private RootInfo getMostSpecificRootForPath(String path, boolean visible) {
             }
         }
     }
+
     return mostSpecificRoot;
 }
+```
 
+反向从docId建`File`时，这份r48源码保留了`visible`形参，但选根路径的表达式并没有读取它：
+
+```java
 private File buildFile(RootInfo root, String docId, boolean visible, boolean mustExist)
         throws FileNotFoundException {
     final int splitIndex = docId.indexOf(':', 1);
     final String path = docId.substring(splitIndex + 1);
+
     File target = root.visiblePath != null ? root.visiblePath : root.path;
-    if (target == null) return null;
-    if (!target.exists()) target.mkdirs();
+    if (target == null) {
+        return null;
+    }
+    if (!target.exists()) {
+        target.mkdirs();
+    }
     target = new File(target, path);
     if (mustExist && !target.exists()) {
         throw new FileNotFoundException("Missing file for " + docId + " at " + target);
@@ -327,7 +345,7 @@ private File buildFile(RootInfo root, String docId, boolean visible, boolean mus
 }
 ```
 
-这里最值得练习的是“注释、参数名与实现不一致时，以当前版本执行表达式为准，同时记录版本限定”，而不是替源码补一个不存在的设计意图。
+这里最值得练习的是“参数名与实现不一致时，以当前版本的执行表达式为准，同时记录版本限定”。另一个容易漏掉的副作用是：如果选中的根路径尚不存在，`buildFile()`会调用`mkdirs()`；所以不能笼统称它为纯只读映射函数。
 
 ## 61. 路径与安全关系图
 
@@ -410,29 +428,35 @@ MIME以`image/`开头就加thumbnail；`MetadataReader`支持的文件类型以�
 
 源码：`frameworks/base/core/java/com/android/internal/content/FileSystemProvider.java`
 
-```java
-private static class DirectoryObserver extends FileObserver {
-    private static final int NOTIFY_EVENTS = ATTRIB | CLOSE_WRITE | MOVED_FROM | MOVED_TO
-            | CREATE | DELETE | DELETE_SELF | MOVE_SELF;
+下面分别摘录`DirectoryObserver.onEvent()`和`DirectoryCursor`；它们是同文件中的两个相邻内部类，不是一段连续方法体。前者接收到关注的文件事件后，通知每个活跃Cursor以及对应URI：
 
-    @Override
-    public void onEvent(int event, String path) {
-        if ((event & NOTIFY_EVENTS) != 0) {
-            for (DirectoryCursor cursor : mCursors) {
-                cursor.notifyChanged();
-            }
-            mResolver.notifyChange(mNotifyUri, null, false);
+```java
+@Override
+public void onEvent(int event, String path) {
+    if ((event & NOTIFY_EVENTS) != 0) {
+        if (LOG_INOTIFY) Log.d(TAG, "onEvent() " + event + " at " + path);
+        for (DirectoryCursor cursor : mCursors) {
+            cursor.notifyChanged();
         }
+        mResolver.notifyChange(mNotifyUri, null, false);
     }
 }
+```
 
+后者设置通知URI、加入观察列表，并在关闭时解除观察：
+
+```java
 private class DirectoryCursor extends MatrixCursor {
+    private final File mFile;
+
     public DirectoryCursor(String[] columnNames, String docId, File file) {
         super(columnNames);
+
         final Uri notifyUri = buildNotificationUri(docId);
-        boolean registerSelfObserver = false;
+        boolean registerSelfObserver = false; // Our FileObserver sees all relevant changes.
         setNotificationUris(getContext().getContentResolver(), Arrays.asList(notifyUri),
                 getContext().getContentResolver().getUserId(), registerSelfObserver);
+
         mFile = file;
         startObserving(mFile, notifyUri, this);
     }
@@ -627,11 +651,11 @@ rg -n 'class ExternalStorageProvider|extends FileSystemProvider|class FileSystem
 cd /Users/ninebot/androidSource
 rg -n -C 8 'getDocIdForFileMaybeCreate|getMostSpecificRootForPath|buildFile\(' \
   frameworks/base/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
-rg -n 'visiblePath != null \? root.visiblePath : root.path|path.startsWith\(rootPath\)' \
+rg -n 'visiblePath != null \? root.visiblePath : root.path|path.startsWith\(rootPath\)|getPathFromDocId\(' \
   frameworks/base/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
 ```
 
-阅读后应能回答：File转ID为什么先internal后visible；ID转File为什么在r48并未服从visible参数。
+阅读后应能回答：File转ID为什么先internal后visible；ID转File为什么在r48并未服从visible参数；`getPathFromDocId()`的尾斜杠处理到底有没有进入`buildFile()`。再用第47节的示意路径分别算`getFileForDocId(docId, false/true)`，不要运行真实文件操作。
 
 ## 114. macOS只读练习三：验证24条和Cursor快照
 
@@ -685,7 +709,7 @@ rg -n -C 4 'scanFile\(@NonNull ContentResolver|ACTION_MEDIA_SCANNER_SCAN_FILE' \
 
 ## 119. 生成后复读修正记录
 
-复读时专门反向核了这些易错点：第一，不再写“visible=true才走visiblePath”，而明确`buildFile()`忽略参数；第二，把most-specific root限定为纯字符串startsWith而非canonical contains；第三，把搜索上限由注释23修正为执行代码24；第四，说明无扩展名文件连名称查询也不会命中，未知扩展名则只在MIME过滤时失败；第五，区分MatrixCursor快照与change通知；第六，确认sortOrder未用、CancellationSignal未用；第七，确认move未使用sourceParentDocumentId；第八，区分阻塞`MediaStore.scanFile()`与关闭后的扫描广播；第九，补出删除只显式include pending、默认exclude trashed；第十，区分standard rename/delete的双URI撤销与move只走子类document撤销；第十一，不把目录metadata count误写成包含目录；第十二，补出搜索无效root空指针、eject无锁读取与root缺失分支身份恢复不成对；第十三，确认公开MediaStore桥接只带persisted URI permissions；第十四，强调mkdir/scan/grant/数据库失败不会组成共同回滚。
+复读时专门反向核了这些易错点：第一，不再写“visible=true才走visiblePath”，而明确`buildFile()`忽略参数，且`getPathFromDocId()`的尾斜杠处理没有进入该方法；第二，把most-specific root限定为纯字符串startsWith而非canonical contains；第三，把搜索上限由注释23修正为执行代码24；第四，说明无扩展名文件连名称查询也不会命中，未知扩展名则只在MIME过滤时失败；第五，区分MatrixCursor快照与change通知；第六，确认sortOrder未用、CancellationSignal未用；第七，确认move未使用sourceParentDocumentId；第八，区分阻塞`MediaStore.scanFile()`与关闭后的扫描广播；第九，补出删除只显式include pending、默认exclude trashed；第十，区分standard rename/delete的双URI撤销与move只走子类document撤销；第十一，不把目录metadata count误写成包含目录；第十二，补出搜索无效root空指针、eject无锁读取与root缺失分支身份恢复不成对；第十三，确认公开MediaStore桥接只带persisted URI permissions；第十四，强调mkdir/scan/grant/数据库失败不会组成共同回滚。
 
 ## 120. 本章小结与下一章入口
 

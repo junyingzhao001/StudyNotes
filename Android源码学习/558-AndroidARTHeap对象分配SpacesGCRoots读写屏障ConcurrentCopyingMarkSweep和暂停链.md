@@ -121,8 +121,9 @@ RegionTLAB同样是线程局部思想，但底层来自RegionSpace的一段regio
 
 ## 15. 第一段真实Java源码：`Runtime.gc()`只是显式请求入口
 
+以下连续摘自 `libcore/ojluni/src/main/java/java/lang/Runtime.java:772-779`。入口先通知当前线程的BlockGuard策略，再进入native GC请求。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/Runtime.java
 // Android-changed: Added BlockGuard check to gc()
 // public native void gc();
 public void gc() {
@@ -666,8 +667,9 @@ GC结束后Heap根据target footprint、目标利用率、估算分配速度和c
 
 ## 97. 第二段真实Java源码：non-moving与native分配通知API
 
+下面是 `libcore/libart/src/main/java/dalvik/system/VMRuntime.java` 第454—457、472—475、514—516、533—535行的**四组签名选摘**；每组保持原文，但中间隔着其他方法和长注释，绝不是一个连续代码块。它们分别对应不可移动数组、取地址、native字节增加与减少；不要从排版推断调用顺序。
+
 ```java
-// libcore/libart/src/main/java/dalvik/system/VMRuntime.java
 @UnsupportedAppUsage
 @libcore.api.CorePlatformApi
 @FastNative
@@ -703,8 +705,9 @@ NativeAllocationRegistry/VMRuntime把native占用纳入一种加权压力模型�
 
 ## 100. 第三段真实Java源码：`NativeAllocationRegistry`怎样绑定Cleaner
 
+下面逐字保留`libcore/luni/src/main/java/libcore/util/NativeAllocationRegistry.java`的连续方法；`catch`后的两条注释解释了为什么先构造Cleaner、再启用native指针：
+
 ```java
-// libcore/luni/src/main/java/libcore/util/NativeAllocationRegistry.java
 public Runnable registerNativeAllocation(Object referent, long nativePtr) {
     if (referent == null) {
         throw new IllegalArgumentException("referent is null");
@@ -723,8 +726,10 @@ public Runnable registerNativeAllocation(Object referent, long nativePtr) {
     } catch (VirtualMachineError vme /* probably OutOfMemoryError */) {
         applyFreeFunction(freeFunction, nativePtr);
         throw vme;
-    }
+    } // Other exceptions are impossible.
+    // Enable the cleaner only after we can no longer throw anything, including OOME.
     thunk.setNativePtr(nativePtr);
+    // Ensure that cleaner doesn't get invoked before we enable it.
     Reference.reachabilityFence(referent);
     return result;
 }

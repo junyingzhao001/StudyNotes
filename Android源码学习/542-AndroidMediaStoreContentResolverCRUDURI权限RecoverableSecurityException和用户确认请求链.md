@@ -4,7 +4,7 @@
 
 ## 1. 本章解决什么问题
 
-应用拿到`content://media/external/images/media/123`以后，为什么有时能查、能读，却不能改？为什么同一个`update()`可能直接成功、抛`RecoverableSecurityException`，也可能只抛普通`SecurityException`？`createWriteRequest()`、`createTrashRequest()`、`createDeleteRequest()`有什么本质差别？这一章把“调用API、定位行、过滤结果、判断权限、处理用户决定、修改数据库和文件”串成一条完整链。
+应用拿到`content://media/external/images/media/123`以后，为什么有时能查、能读，却不能改？为什么同一个`update()`可能直接成功、抛`RecoverableSecurityException`，也可能只抛普通`SecurityException`？`createWriteRequest()`、`createTrashRequest()`、`createFavoriteRequest()`、`createDeleteRequest()`有什么本质差别？这一章把“调用API、定位行、过滤结果、判断权限、执行请求、修改数据库和文件”串成一条完整链；其中r48的favorite请求可能根本没有人工确认。
 
 ## 2. 一句话定位
 
@@ -57,24 +57,52 @@ Resolver保存调用包名和attribution tag，Binder还保留UID/PID。MediaPro
 
 ## 10. ContentResolver查询源码骨架
 
+以下是 `ContentResolver.query()` 的**教学化节选**，保留决定重试与资源归属的条件；初始化取消信号、耗时统计及外层 `finally` 释放逻辑仍需到原文件接着读。尤其 provider/结果 Cursor 可能为空，不能把下段写成无条件解引用。
+
 ```java
 IContentProvider unstableProvider = acquireUnstableProvider(uri);
-try {
-    qCursor = unstableProvider.query(mPackageName, mAttributionTag, uri,
-            projection, queryArgs, remoteCancellationSignal);
-} catch (DeadObjectException e) {
-    unstableProviderDied(unstableProvider);
-    stableProvider = acquireProvider(uri);
-    qCursor = stableProvider.query(mPackageName, mAttributionTag, uri,
-            projection, queryArgs, remoteCancellationSignal);
+if (unstableProvider == null) {
+    return null;
 }
-qCursor.getCount();
-final IContentProvider provider = (stableProvider != null)
-        ? stableProvider : acquireProvider(uri);
-return new CursorWrapperInner(qCursor, provider);
+IContentProvider stableProvider = null;
+Cursor qCursor = null;
 ```
 
-这段代码同时说明三件事：查询能针对provider死亡重试一次；实际执行可能延迟到Cursor被访问；成功返回的Cursor承担释放stable provider的责任。它没有替应用自动重放insert/update/delete，因为写操作重放可能产生重复副作用。
+```java
+try {
+    qCursor = unstableProvider.query(mPackageName, mAttributionTag, uri, projection,
+            queryArgs, remoteCancellationSignal);
+} catch (DeadObjectException e) {
+    // The remote process has died...  but we only hold an unstable
+    // reference though, so we might recover!!!  Let's try!!!!
+    // This is exciting!!1!!1!!!!1
+    unstableProviderDied(unstableProvider);
+    stableProvider = acquireProvider(uri);
+    if (stableProvider == null) {
+        return null;
+    }
+    qCursor = stableProvider.query(mPackageName, mAttributionTag, uri, projection,
+            queryArgs, remoteCancellationSignal);
+}
+if (qCursor == null) {
+    return null;
+}
+
+// Force query execution.  Might fail and throw a runtime exception here.
+qCursor.getCount();
+```
+
+```java
+// Wrap the cursor object into CursorWrapperInner object.
+final IContentProvider provider = (stableProvider != null) ? stableProvider
+        : acquireProvider(uri);
+final CursorWrapperInner wrapper = new CursorWrapperInner(qCursor, provider);
+stableProvider = null;
+qCursor = null;
+return wrapper;
+```
+
+这些**不连续**片段分别展示取得引用、一次死亡重试和 Cursor 包装：查询能针对provider死亡重试一次；实际执行可能延迟到Cursor被访问；成功返回的Cursor承担释放stable provider的责任。它没有替应用自动重放insert/update/delete，因为写操作重放可能产生重复副作用。
 
 ## 11. 写操作为什么直接用stable provider
 
@@ -371,21 +399,43 @@ ContentProviderOperation设置`withExceptionAllowed(true)`后，单项异常可�
 
 ## 80. MediaProvider batch事务源码骨架
 
+以下连续摘自 `MediaProvider.applyBatch()`；同一 `DatabaseHelper` 只开启一次事务，异常与收尾在 `catch/finally` 中处理。`op.isExceptionAllowed()` 只影响已经活动事务中的嵌套限制，不表示整个批次跨卷原子化。
+
 ```java
-for (ContentProviderOperation op : operations) {
-    final DatabaseHelper helper = getDatabaseForUri(op.getUri());
-    if (!helper.isTransactionActive()) {
-        helper.beginTransaction();
-        transactions.add(helper);
-    } else if (!op.isExceptionAllowed()) {
-        throw new IllegalStateException("Nested transactions not supported");
+// Open transactions on databases for requested volumes
+final Set<DatabaseHelper> transactions = new ArraySet<>();
+try {
+    for (ContentProviderOperation op : operations) {
+        final DatabaseHelper helper = getDatabaseForUri(op.getUri());
+        if (transactions.contains(helper)) continue;
+
+        if (!helper.isTransactionActive()) {
+            helper.beginTransaction();
+            transactions.add(helper);
+        } else {
+            // We normally don't allow nested transactions (since we
+            // don't have a good way to selectively roll them back) but
+            // if the incoming operation is ignoring exceptions, then we
+            // don't need to worry about partial rollback and can
+            // piggyback on the larger active transaction
+            if (!op.isExceptionAllowed()) {
+                throw new IllegalStateException("Nested transactions not supported");
+            }
+        }
+    }
+
+    final ContentProviderResult[] result = super.applyBatch(operations);
+    for (DatabaseHelper helper : transactions) {
+        helper.setTransactionSuccessful();
+    }
+    return result;
+} catch (VolumeNotFoundException e) {
+    throw e.rethrowAsIllegalArgumentException();
+} finally {
+    for (DatabaseHelper helper : transactions) {
+        helper.endTransaction();
     }
 }
-final ContentProviderResult[] result = super.applyBatch(operations);
-for (DatabaseHelper helper : transactions) {
-    helper.setTransactionSuccessful();
-}
-return result;
 ```
 
 源码只把每个helper的数据库operation组织在事务里。它没有把文件系统、缩略图、DownloadManager通知或多个helper绑成全局事务；而exceptionAllowed结果需要调用者逐项检查，不能只因applyBatch正常返回就认为全部成功。
@@ -461,7 +511,19 @@ Downloads URI在CRUD中有item路由，但不在allowUserGrant列表。普通应
 
 ## 94. `createFavoriteRequest()`在r48有特殊实现
 
-API形式与trash相同，只能设置IS_FAVORITE。PermissionActivity在Android 11 r48中对favorite/unfavorite自动调用positive action，不真正展示确认对话框；注释说明仍要求开发者走该流程，以便未来政策可以开始提示。不能把这一版本行为写成永久平台保证。
+API形式与trash相同，只能设置IS_FAVORITE。PermissionActivity在Android 11 r48中对favorite/unfavorite自动调用positive action，不真正展示确认对话框；注释说明仍要求开发者走该流程，以便未来政策可以开始提示。这里的“positive”是程序自动进入允许分支，**不是用户点击了允许**。不能把这一版本行为写成永久平台保证。
+
+`packages/providers/MediaProvider/src/com/android/providers/media/PermissionActivity.java:157-164`的连续源码把这个例外写得很直白：
+
+```java
+switch (verb) {
+    case VERB_FAVORITE:
+    case VERB_UNFAVORITE: {
+        onPositiveAction(null, 0);
+        return;
+    }
+}
+```
 
 ## 95. `createDeleteRequest()`直接代执行永久删除
 
@@ -469,13 +531,13 @@ API形式与trash相同，只能设置IS_FAVORITE。PermissionActivity在Android
 
 ## 96. 四种请求的差异表
 
-| API | 用户允许后系统做什么 | 应用是否重做原操作 | 主要生命周期 |
+| API | r48的执行入口与动作 | 应用是否重做原操作 | 主要生命周期 |
 |---|---|---|---|
-| RecoverableSecurityException action | 给单个item授予读写URI权限 | 是 | 与请求Activity相关 |
-| createWriteRequest | 给多个item授予读写URI权限 | 是 | 与请求Activity相关 |
-| createTrashRequest | 直接更新IS_TRASHED | 否 | 本次请求完成即结束 |
-| createFavoriteRequest | 直接更新IS_FAVORITE；r48自动同意流程 | 否 | 本次请求完成即结束 |
-| createDeleteRequest | 直接逐项delete | 否 | 本次请求完成即结束 |
+| RecoverableSecurityException action | 用户确认后给单个item授予读写URI权限 | 是 | 与请求Activity相关 |
+| createWriteRequest | 用户确认后给多个item授予读写URI权限 | 是 | 与请求Activity相关 |
+| createTrashRequest | 用户确认后直接更新IS_TRASHED | 否 | 本次请求完成即结束 |
+| createFavoriteRequest | r48无人工确认，自动进入positive分支更新IS_FAVORITE | 否 | 本次请求完成即结束 |
+| createDeleteRequest | 用户确认后直接逐项delete | 否 | 本次请求完成即结束 |
 
 ## 97. 请求集合不能为空
 
@@ -495,33 +557,57 @@ Provider以固定request code 42创建Activity PendingIntent，并使用ONE_SHOT
 
 ## 101. PermissionActivity先防界面覆盖攻击
 
-窗口设置隐藏非系统overlay，禁止点外部关闭，对话框不可cancel，并吞掉Back键。它从PendingIntent启动者解析calling package和应用label，再异步加载媒体描述/缩略图。安全确认不是普通可随意嵌入的应用Dialog。
+窗口设置隐藏非系统overlay，并配置确认对话框不可点外部关闭、不可cancel，还吞掉Back键。它从PendingIntent启动者解析calling package和应用label，再异步加载媒体描述/缩略图。但r48的favorite/unfavorite会在加载确认内容前自动进入positive分支，根本不显示此对话框；这些Dialog约束不能反推“每种请求都出现过人工确认”。
 
 ## 102. 用户允许后的源码骨架
 
+以下按 `PermissionActivity.onPositiveAction()` 后台任务的 switch 原顺序摘录。`TRASH/FAVORITE` 在 update operation 里加了 `QUERY_ARG_ALLOW_MOVEMENT`；`DELETE` 是另一条 delete operation 路径，四类请求不应合并成“给应用发写权限”。
+
 ```java
-case MediaStore.CREATE_WRITE_REQUEST_CALL:
+case MediaStore.CREATE_WRITE_REQUEST_CALL: {
     for (Uri uri : uris) {
         grantUriPermission(getCallingPackage(), uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
                         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
     }
     break;
+}
 case MediaStore.CREATE_TRASH_REQUEST_CALL:
-case MediaStore.CREATE_FAVORITE_REQUEST_CALL:
+case MediaStore.CREATE_FAVORITE_REQUEST_CALL: {
+    final ArrayList<ContentProviderOperation> ops = new ArrayList<>();
     for (Uri uri : uris) {
         ops.add(ContentProviderOperation.newUpdate(uri)
-                .withValues(values).withExceptionAllowed(true).build());
+                .withValues(values)
+                .withExtra(MediaStore.QUERY_ARG_ALLOW_MOVEMENT, true)
+                .withExceptionAllowed(true)
+                .build());
     }
     getContentResolver().applyBatch(MediaStore.AUTHORITY, ops);
     break;
+}
+case MediaStore.CREATE_DELETE_REQUEST_CALL: {
+    final ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+    for (Uri uri : uris) {
+        ops.add(ContentProviderOperation.newDelete(uri)
+                .withExceptionAllowed(true)
+                .build());
+    }
+    getContentResolver().applyBatch(MediaStore.AUTHORITY, ops);
+    break;
+}
 ```
 
-真实源码还为trash/favorite附加allow movement；delete分支建立exceptionAllowed delete operations。关键区别是write分支发grant，另外三类请求由系统身份直接执行具体动作。
+关键区别是write分支发grant，另外三类请求由系统身份直接执行具体动作。后台任务外层还会捕获异常并写日志，`RESULT_OK`因此不能当作每个URI都成功的证明（见下一节）。
 
 ## 103. `RESULT_OK`不严格证明每一项都成功
 
-PermissionActivity的后台任务catch所有Exception只写日志，`onPostExecute()`仍无条件设置RESULT_OK；各operation又用了exceptionAllowed，单项失败可能只出现在ContentProviderResult中，而Activity并未逐项检查。因而r48的RESULT_OK可靠表示“用户同意且任务已结束”，不能严格推导为“每个URI均变更成功”。
+PermissionActivity的后台任务catch所有Exception只写日志，`onPostExecute()`仍无条件设置RESULT_OK；各operation又用了exceptionAllowed，单项失败可能只出现在ContentProviderResult中，而Activity并未逐项检查。因此r48的RESULT_OK只说明**positive分支的后台任务已经结束并返回**：write/trash/delete通常由用户点击允许进入，favorite/unfavorite却是自动进入。它既不统一证明“用户亲自同意”，也不证明“每个URI均变更成功”。`PermissionActivity.java:265`的关键原文是：
+
+```java
+setResult(Activity.RESULT_OK);
+```
+
+这行位于`onPostExecute()`中；后面还要处理进度对话框与`finish()`，请接着读原文件。
 
 ## 104. 应用收到结果后怎样验证
 
@@ -529,11 +615,11 @@ write request后用`checkUriPermission()`或直接重试目标操作；trash/fav
 
 ## 105. 用户拒绝时发生什么
 
-negative action记录metrics，返回RESULT_CANCELED并finish，不授grant也不代执行mutation。应用应保留可理解的取消状态，不应立即循环再弹。同样，Activity初始化失败会直接finish，调用方也不能把“没有RESULT_OK”模糊地当成平台已删除内容。
+在实际展示确认框的write/trash/delete请求中，用户点拒绝会走negative action：记录metrics，返回RESULT_CANCELED并finish，不授grant也不代执行mutation。应用应保留可理解的取消状态，不应立即循环再弹。r48的favorite/unfavorite不显示确认框，因此没有“用户点拒绝”的正常交互分支；Activity初始化失败仍可能直接finish，调用方也不能把“没有RESULT_OK”模糊地当成平台已删除内容。
 
 ## 106. 多URI请求存在竞态
 
-createRequest主要验证URI类型；从创建PendingIntent到用户点击之间，行可能消失、volume可能卸载、owner或grant可能变化。因此操作阶段必须重新走MediaProvider的URI、数据库与权限判断。确认UI看到的是一个快照，不是锁住所有目标直到用户决定。
+createRequest主要验证URI类型；从创建PendingIntent到执行阶段之间，行可能消失、volume可能卸载、owner或grant可能变化。write/trash/delete可能等用户点击，r48的favorite/unfavorite则自动进入执行分支，但两者都不能把生成请求时的状态当作锁定快照。操作阶段必须重新走MediaProvider的URI、数据库与权限判断。
 
 ## 107. URI权限不支持persistable与prefix
 
@@ -596,7 +682,7 @@ cd /Users/ninebot/androidSource && rg -n "resolveVolumeName|ensureFileColumns|bu
 
 ## 116. 四个练习应得到的答案
 
-练习一应看到query只对provider死亡重试一次且Cursor持有provider；练习二应证明只有可读但不可写的强类型item可恢复；练习三应区分write grant与trash/favorite/delete代执行，并发现RESULT_OK的逐项成功漏洞；练习四应得到“插入行、写字节、发布扫描”三阶段，而不是一次insert完成全部工作。
+练习一应看到query只对provider死亡重试一次且Cursor持有provider；练习二应证明只有可读但不可写的强类型item可恢复；练习三应区分write grant与trash/favorite/delete代执行，还要同时发现r48的favorite自动positive以及RESULT_OK不保证逐项成功；练习四应得到“插入行、写字节、发布扫描”三阶段，而不是一次insert完成全部工作。
 
 ## 117. 十二个常见误解速查
 
@@ -608,7 +694,7 @@ ContentResolver不是SQLite连接；有集合读权限不等于能写所有行�
 
 ## 119. 复读后专门修正的难点
 
-第一，修正“有读权限即可弹写授权”为必须是强类型单item且TYPE_QUERY可见；第二，限定Files/Downloads即使带ID也不可走implicit或explicit用户请求；第三，区分RecoverableSecurityException/createWriteRequest授予能力与trash/favorite/delete代执行；第四，修正RESULT_OK为用户已同意且任务结束，不保证r48每项成功；第五，补充空URI集合会在客户端iterator.next失败；第六，指出PendingIntent同action请求可能互相cancel；第七，限定manager插入DATA例外不能外推到update；第八，强调rename/delete文件副作用不在SQLite事务回滚域；第九，说明collection无prefix grant不会授予子行；第十，明确publish scan异常不会神奇回滚已提交状态。
+第一，修正“有读权限即可弹写授权”为必须是强类型单item且TYPE_QUERY可见；第二，限定Files/Downloads即使带ID也不可走implicit或explicit用户请求；第三，区分RecoverableSecurityException/createWriteRequest授予能力与trash/favorite/delete代执行；第四，修正RESULT_OK为positive后台任务结束，不保证用户亲自同意或r48每项成功，favorite在此版本会自动positive；第五，补充空URI集合会在客户端iterator.next失败；第六，指出PendingIntent同action请求可能互相cancel；第七，限定manager插入DATA例外不能外推到update；第八，强调rename/delete文件副作用不在SQLite事务回滚域；第九，说明collection无prefix grant不会授予子行；第十，明确publish scan异常不会神奇回滚已提交状态。
 
 ## 120. 本章小结与下一章入口
 

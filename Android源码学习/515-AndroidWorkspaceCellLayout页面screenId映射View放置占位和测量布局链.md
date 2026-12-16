@@ -335,13 +335,26 @@ countX/countY取IDP Workspace行列，并创建同尺寸mOccupied与mTmpOccupied
 
 要求cellX/cellY落在网格内；并未在这里校验`cellX+spanX`完整越界，也不检查与已有mOccupied冲突。
 
+以下是`packages/apps/Launcher3/src/com/android/launcher3/CellLayout.java`的连续原文；检查左上角之后还有负span归一化与View ID设置，但没有完整span越界或占位重叠判断：
+
 ```java
-if (lp.cellX >= 0 && lp.cellX <= mCountX - 1
-        && lp.cellY >= 0 && lp.cellY <= mCountY - 1) {
+if (lp.cellX >= 0 && lp.cellX <= mCountX - 1 && lp.cellY >= 0 && lp.cellY <= mCountY - 1) {
+    // If the horizontal or vertical span is set to -1, it is taken to
+    // mean that it spans the extent of the CellLayout
+    if (lp.cellHSpan < 0) lp.cellHSpan = mCountX;
+    if (lp.cellVSpan < 0) lp.cellVSpan = mCountY;
+
+    child.setId(childId);
+    if (LOGD) {
+        Log.d(TAG, "Adding view to ShortcutsAndWidgetsContainer: " + child);
+    }
     mShortcutsAndWidgets.addView(child, index, lp);
+
     if (markCells) markCellsAsOccupiedForView(child);
+
     return true;
 }
+return false;
 ```
 
 ## 75. 越界span的占位会被截断

@@ -273,6 +273,8 @@ refill中直接执行`sectionName.equals(lastSectionName)`，没有空保护。�
 
 AlphabeticalAppsList和AllAppsRecyclerView保存`IDP.numColumns`，而AllAppsGridAdapter的spanCount使用`IDP.numAllAppsColumns`。当产品把All Apps列数配置得不同于Workspace列数时，真实排版、rowIndex、回收池容量和滚动高度估算可能不一致，这是r48重要边界。
 
+下面三行分别摘自 `packages/apps/Launcher3/src/com/android/launcher3/allapps/AlphabeticalAppsList.java`、`AllAppsRecyclerView.java` 和 `AllAppsGridAdapter.java`；代码框中的文件名注释是阅读标记，不属于AOSP源码，也不是同一方法中连续执行的三行。
+
 ```java
 // AlphabeticalAppsList
 mNumAppsPerRow = mLauncher.getDeviceProfile().inv.numColumns;
@@ -381,12 +383,12 @@ AppsGridLayoutManager把event.itemCount改为filtered app数，并调整from/to 
 
 ## 81. getRowsNotForAccessibility中的Math.max可疑
 
-源码把`adapterPosition`改为`Math.max(adapterPosition, items.size()-1)`。对任何正常position都会提升到最后一项，于是每次都统计全列表非icon行；若position本就越界还可能循环访问越界。按方法注释语义更像应使用min，这是r48明确的源码审计点。
+源码把`adapterPosition`改为`Math.max(adapterPosition, mApps.getAdapterItems().size()-1)`；局部变量`items`指向同一个列表。对任何正常position都会提升到最后一项，于是每次都统计全列表非icon行；若position本就越界还可能循环访问越界。按方法注释语义更像应使用min，这是r48明确的源码审计点。
 
 ```java
 private int getRowsNotForAccessibility(int adapterPosition) {
     List<AdapterItem> items = mApps.getAdapterItems();
-    adapterPosition = Math.max(adapterPosition, items.size() - 1);
+    adapterPosition = Math.max(adapterPosition, mApps.getAdapterItems().size() - 1);
     int extraRows = 0;
     for (int i = 0; i <= adapterPosition; i++) {
         if (!isViewType(items.get(i).viewType, VIEW_TYPE_MASK_ICON)) {

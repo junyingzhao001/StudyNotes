@@ -450,22 +450,30 @@ Java `CallSite`只有一个runtime已知的package-private `MethodHandle target`
 
 ## 69. 第一段真实Java源码：MutableCallSite只允许同类型换target
 
-下面来自`MutableCallSite.java`，展示普通字段读取、类型检查和正常写入。它不会因setTarget自动再次执行bootstrap method。
+下面三处分别来自`MutableCallSite.java`的三个方法。源码中的方法之间有解释内存可见性与参数约束的Javadoc；分开摘录，避免看起来像一段连续代码。它不会因`setTarget()`自动再次执行bootstrap method。
 
 ```java
-    @Override public final MethodHandle getTarget() {
-        return target;
-    }
+@Override public final MethodHandle getTarget() {
+    return target;
+}
+```
 
-    @Override public void setTarget(MethodHandle newTarget) {
-        checkTargetChange(this.target, newTarget);
-        setTargetNormal(newTarget);
-    }
+读取普通字段后，更新目标前先检查新旧`MethodType`是否一致：
 
-    @Override
-    public final MethodHandle dynamicInvoker() {
-        return makeDynamicInvoker();
-    }
+```java
+@Override public void setTarget(MethodHandle newTarget) {
+    checkTargetChange(this.target, newTarget);
+    setTargetNormal(newTarget);
+}
+```
+
+`dynamicInvoker()`取得可继续跟随target变化的调用句柄：
+
+```java
+@Override
+public final MethodHandle dynamicInvoker() {
+    return makeDynamicInvoker();
+}
 ```
 
 `setTargetNormal()`在本地CallSite类里只是`target = newTarget`，没有volatile语义。
@@ -532,13 +540,13 @@ desugar可把lambda变成实现函数接口的合成类，把默认接口方法�
 
 ## 80. 本地`LambdaMetafactory`是否真的生成类
 
-没有。`libcore/ojluni/src/lambda/.../LambdaMetafactory.java`只声明三个flag，`metafactory()`和`altMetafactory()`方法体都直接`return null`。
+没有。`libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java:28-49`只声明三个flag，`metafactory()`和`altMetafactory()`方法体都直接`return null`。注意路径中确有连续两个`java`目录：前一个是源码集，后一个是包目录。
 
 若把它作为真正BSM交给r48 invoke-custom，ART会在结果校验处对null抛ClassCastException，再包装BootstrapMethodError。
 
 ## 81. 第二段真实Java源码：LambdaMetafactory是占位实现
 
-下面是本地文件的完整功能主体，不存在隐藏的native生成入口。
+下面是本地`libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java:28-49`的完整功能主体，不存在隐藏的native生成入口。
 
 ```java
 public class LambdaMetafactory {

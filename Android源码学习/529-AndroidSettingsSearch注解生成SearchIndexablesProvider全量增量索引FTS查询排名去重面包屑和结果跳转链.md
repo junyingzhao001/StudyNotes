@@ -76,20 +76,27 @@ onCreate创建结果Adapter、历史查询Controller和FeatureProvider，然后�
 
 ## 15. 生成注册项的关键源码
 
-```java
-builder.addCode(
-        "$N(new SearchIndexableData($L.class, $L"
-                + ".SEARCH_INDEX_DATA_PROVIDER));\n",
-        addIndex, className, className);
+以下是`frameworks/base/packages/SettingsLib/search/processor-src/com/android/settingslib/search/IndexableProcessor.java:132-149`的连续原文。`builder.addCode()`处在遍历被注解类的分支里；若类名为空会抛异常，循环结束后才构建`getProviderValues`方法。不能把两段代码误读成在同一个分支内紧邻执行：
 
-final MethodSpec getProviderValues = MethodSpec.methodBuilder("getProviderValues")
-        .addAnnotation(Override.class)
-        .addModifiers(Modifier.PUBLIC)
-        .returns(ParameterizedTypeName.get(
-                ClassName.get(Collection.class),
-                searchIndexableData))
-        .addCode("return $N;\n", providers)
-        .build();
+```java
+                    builder.addCode(
+                            "$N(new SearchIndexableData($L.class, $L"
+                                    + ".SEARCH_INDEX_DATA_PROVIDER));\n",
+                            addIndex, className, className);
+                } else {
+                    throw new IllegalStateException("Null classname from " + element);
+                }
+            }
+        }
+
+        final MethodSpec getProviderValues = MethodSpec.methodBuilder("getProviderValues")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(ParameterizedTypeName.get(
+                        ClassName.get(Collection.class),
+                        searchIndexableData))
+                .addCode("return $N;\n", providers)
+                .build();
 ```
 
 生成集合同时保存目标类和Provider对象，Settings运行时可直接遍历。
@@ -202,6 +209,8 @@ DatabaseIndexingManager用`SearchIndexablesContract.PROVIDER_INTERFACE`查询所
 
 ## 37. 全量判断的核心源码
 
+以下是`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/indexing/DatabaseIndexingManager.java`中`performIndexing()`的连续原文：
+
 ```java
 final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
 final List<ResolveInfo> providers =
@@ -215,6 +224,7 @@ if (isFullIndex) {
 
 PreIndexData indexData = getIndexDataFromProviders(providers, isFullIndex);
 
+final long updateDatabaseStartTime = System.currentTimeMillis();
 updateDatabase(indexData, isFullIndex);
 IndexDatabaseHelper.setIndexed(mContext, providers);
 ```
@@ -263,11 +273,47 @@ Settings或其他Provider APK版本变化会改变versioned names并触发full�
 
 ## 48. “零排除项”不会写入authority Map
 
-Collector只有`keys != null && !keys.isEmpty()`才调用`addNonIndexableKeysForAuthority()`。所以返回成功但0行，与Provider未识别/查询失败，都会表现为Map里没有该authority。
+Collector只有`keys != null && !keys.isEmpty()`才调用`addNonIndexableKeysForAuthority()`。证据是`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/indexing/PreIndexDataCollector.java:167-176`的连续原文：
+
+```java
+private void addNonIndexablesKeysFromRemoteProvider(String packageName, String authority) {
+    final List<String> keys =
+            getNonIndexablesKeysFromRemoteProvider(packageName, authority);
+
+    if (keys != null && !keys.isEmpty()) {
+        Set<String> keySet = new ArraySet<>();
+        keySet.addAll(keys);
+        mIndexData.addNonIndexableKeysForAuthority(authority, keySet);
+    }
+}
+```
+
+因此，**“成功查询，返回空列表”并不会留下一个空Set**。在后续更新者眼中，它与Provider未识别、返回null Cursor等没有写入此Map的情况，都会表现为`nonIndexableKeys.get(authority) == null`。这不是说几种原因完全相同，而是说这里保存的数据不足以区分它们。
 
 ## 49. 这会造成最后一个disabled key难以增量恢复
 
-updateDataInDatabase只在`authorityKeys != null && !contains(key)`时把disabled改回enabled；当某authority从一个排除key变为零排除时，authorityKeys为null，旧行保持disabled，直到下一次full rebuild或再次出现非空集合。这是r48非常具体的增量一致性缺口。
+`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/indexing/DatabaseIndexingManager.java:283-298`的disabled行扫描连续原文如下。注意注释把`null`解释成“未知authority”，但第48节已经证明“已知authority恰好零排除项”也会得到`null`：
+
+```java
+while (disabledResults.moveToNext()) {
+    authority = disabledResults.getString(disabledResults.getColumnIndexOrThrow(
+            DATA_AUTHORITY));
+
+    final String key = disabledResults.getString(disabledResults.getColumnIndexOrThrow(
+            DATA_KEY_REF));
+    final Set<String> authorityKeys = nonIndexableKeys.get(authority);
+
+    // The indexed item is set to Disabled but is no longer non-indexable.
+    // We do not enable keys when authorityKeys is null because it means the keys came
+    // from an unrecognized authority and therefore should not be surfaced as results.
+    if (authorityKeys != null && !authorityKeys.contains(key)) {
+        final String whereClause = getKeyWhereClause(key);
+        database.update(TABLE_PREFS_INDEX, disabledToEnabledValue, whereClause, null);
+    }
+}
+```
+
+用一行结果推演：昨天authority A返回`{k1}`，增量更新把数据库中的`k1`置为`enabled=0`；今天A的页面变为可用，Provider成功返回空列表，但第48节的收集器不保存A，所以上述`authorityKeys`得到`null`。`null != null`为假，`k1`仍为0，查询层继续过滤它。若以后A返回`{k2}`，Map中终于有A，且集合不包含`k1`，这次才会把`k1`重新置1；一次full rebuild也会重新计算初始enabled。这是r48具体的增量一致性缺口，并不是“页面已经可用就马上能搜到”。
 
 ## 50. 空key过滤还受日志级别影响
 
@@ -421,13 +467,20 @@ merge先把DatabaseResultTask列表整段add到输出，再把其他任务结果
 
 ## 82. 四轮查询的关键源码
 
+下面先摘`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/query/DatabaseResultTask.java`中的连续四轮查询；动态排名有机会在后面提前返回，所以排序回退代码不能直接拼到这四行后面。
+
 ```java
 final Set<SearchResult> resultSet = new HashSet<>();
+
 resultSet.addAll(firstWordQuery(MATCH_COLUMNS_PRIMARY, BASE_RANKS[0]));
 resultSet.addAll(secondaryWordQuery(MATCH_COLUMNS_PRIMARY, BASE_RANKS[1]));
 resultSet.addAll(anyWordQuery(MATCH_COLUMNS_SECONDARY, BASE_RANKS[2]));
 resultSet.addAll(anyWordQuery(MATCH_COLUMNS_TERTIARY, BASE_RANKS[3]));
+```
 
+若`rankerTask`存在且按时返回，方法调用`getDynamicRankedResults`直接返回；超时/失败或不存在该任务时，才走下面的静态排序回退原文：
+
+```java
 List<SearchResult> resultList = new ArrayList<>(resultSet);
 Collections.sort(resultList);
 return resultList;

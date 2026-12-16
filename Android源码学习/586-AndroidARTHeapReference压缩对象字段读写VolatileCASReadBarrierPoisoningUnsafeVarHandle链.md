@@ -161,7 +161,30 @@ AOT transaction活跃时先读取并记录旧值，以便失败回滚；实际�
 
 ## 36. reference CAS先统一编码域
 
-`CasFieldObjectWithoutWriteBarrier`把expected和new value都通过`PtrCompression<kPoisonHeapReferences,Object>::Compress()`转换成slot使用的32位形式，再在`Atomic<uint32_t>`上CAS。直接拿unpoisoned `ObjPtr`低32位比较会在poison构建中永远不匹配。
+`CasFieldObjectWithoutWriteBarrier`把 expected 和 new value 都通过 `PtrCompression<kPoisonHeapReferences, Object>::Compress()` 转换成 slot 使用的32位形式，再在 `Atomic<uint32_t>` 上 CAS。不能直接拿未经编码的 `ObjPtr` 低32位去比较：poison构建会对地址位取负，**多数非null值**会变成另一组位。
+
+但“永远不匹配”也不对。`art/runtime/mirror/object_reference.h` 中的连续原文是：
+
+```cpp
+  static uint32_t Compress(MirrorType* mirror_ptr) {
+    uintptr_t as_bits = reinterpret_cast<uintptr_t>(mirror_ptr);
+    return static_cast<uint32_t>(kPoisonReferences ? -as_bits : as_bits);
+  }
+```
+
+null 的地址位为0，取负仍为0；纯数字上 `0x80000000` 在32位取负后也等于自身。前者是实际常见的空引用，后者只是说明“取负”并不数学保证每个非零位型都改变，不能据此推断任意特定位型一定是有效对象地址。
+
+`art/runtime/mirror/object-inl.h` 的连续原文则显示 CAS 两侧都明确调用相同编码，再操作32位槽：
+
+```cpp
+  uint32_t old_ref(PtrCompression<kPoisonHeapReferences, Object>::Compress(old_value));
+  uint32_t new_ref(PtrCompression<kPoisonHeapReferences, Object>::Compress(new_value));
+  uint8_t* raw_addr = reinterpret_cast<uint8_t*>(this) + field_offset.Int32Value();
+  Atomic<uint32_t>* atomic_addr = reinterpret_cast<Atomic<uint32_t>*>(raw_addr);
+  return atomic_addr->CompareAndSet(old_ref, new_ref, mode, memory_order);
+```
+
+所以正确要求是“比较值与槽必须处在**同一编码域**”，而不是靠某次位型是否碰巧相等判断程序正确。再往上一层还要处理移动GC下旧地址/新地址的差别，第63—66节继续讲这一层。
 
 ## 37. strong与weak是成功条件差异
 
@@ -629,7 +652,7 @@ test "$(sed -n '233,248p' art/test/160-read-barrier-stress/src/Main.java | shasu
 
 ## 118. 复读后修正的六个易混点
 
-第一，压缩不是base-relative算法；第二，CompressedReference不随heap poison；第三，Baker查holder gray而非referent gray；第四，默认Baker读取可不回写slot，only always-update用于原子更新前规范化；第五，VarHandle解释器把弱序模式升格只属r48实现；第六，ARM64失败Unsafe CAS可留下dirty card，与C++成功后标卡并不冲突。
+第一，压缩不是base-relative算法；第二，CompressedReference不随heap poison；第三，Baker查holder gray而非referent gray；第四，默认Baker读取可不回写slot，only always-update用于原子更新前规范化；第五，VarHandle解释器把弱序模式升格只属r48实现；第六，ARM64失败Unsafe CAS可留下dirty card，与C++成功后标卡并不冲突。再次核源纠正第36节“未经编码低32位在poison构建中永远不匹配”的绝对说法：null的编码仍是0，数学上还有固定点；真正合同是CAS参数与slot同域编码。
 
 ## 119. 本章边界
 

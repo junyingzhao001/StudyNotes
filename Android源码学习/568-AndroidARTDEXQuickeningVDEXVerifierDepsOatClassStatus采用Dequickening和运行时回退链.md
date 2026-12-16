@@ -515,9 +515,25 @@ OatFileManager懒创建名为`Verification thread pool`、线程数1的池，并
 
 初始化时`ParseVerifiedClasses()`只解码各DEX的bit vector；`OatDexFile::GetOatClass()`若发现是VDEX-only，就按DEX顺序和class_def_index查位。true返回status `kVerified`，false返回`kNotReady`，两者的type都是`kOatClassNoneCompiled`，method bitmap和methods pointer均为空。
 
-## 103. 匿名VDEX缓存如何淘汰
+## 103. 匿名VDEX缓存如何淘汰：函数名与实际循环相反
 
-r48最多保留8个匿名VDEX。写新路径且文件尚不存在时，代码扫描同目录符合匿名命名的普通文件，按`stat().st_atime`从旧到新排序；若数量已达8，就从索引7开始删除，使新文件写入后总量回到上限。它是近似LRU，依赖文件系统atime语义。
+`kAnonymousVdexCacheSize`在`oat_file_manager.h`定义为8。写入一个此前不存在的新路径前，`UnlinkLeastRecentlyUsedVdexIfNeeded()`扫描同目录的匿名VDEX普通文件。名字与注释说要删除“least recently used”，但要读真实索引：
+
+```cpp
+std::sort(cache.begin(),
+          cache.end(),
+          [](const auto& a, const auto& b) { return a.first < b.first; });
+for (size_t i = OatFileManager::kAnonymousVdexCacheSize - 1; i < cache.size(); ++i) {
+  if (unlink(cache[i].second.c_str()) != 0) {
+    *error_msg = "Could not unlink anonymous vdex file " + cache[i].second;
+    return false;
+  }
+}
+
+return true;
+```
+
+排序键是`stat().st_atime`，升序意味着旧时间在前、新时间在后；循环却从索引7起删除。恰好已有8个且atime可区分时，删掉的是排序后**最新**的一项，再写新文件回到8个，而不是淘汰最旧的一项。已有更多文件时也保留前7个旧时间项。故这份r48实现不能称作“近似LRU”；函数名表达意图，执行行为以排序方向和删除起点为准。文件系统的atime更新策略及同时间戳排序会影响“新旧”的观察；若目标文件已存在，函数直接返回、不执行本轮淘汰。
 
 ## 104. 第三幅图：匿名VDEX生产、采用与失效
 

@@ -61,6 +61,8 @@ MediaProvider进程创建`internal.db`和`external.db`两个helper。所有外�
 
 ## 11. 两个数据库的真实初始化
 
+下面是 `MediaProvider.onCreate()` 中两处**不连续**原文：创建扫描器与内部/外部数据库之后，还要注册包与存储卷监听，才刷新并挂接卷。不能把 `attachVolume()` 理解成紧接数据库构造的下一条语句。
+
 ```java
 mMediaScanner = new ModernMediaScanner(context);
 
@@ -70,11 +72,13 @@ mInternalDatabase = new DatabaseHelper(context, INTERNAL_DATABASE_NAME,
 mExternalDatabase = new DatabaseHelper(context, EXTERNAL_DATABASE_NAME,
         false, false, false, Column.class,
         Metrics::logSchemaChange, mFilesListener, MIGRATION_LISTENER, mIdGenerator);
+```
 
+```java
 updateVolumes();
-attachVolume(MediaStore.VOLUME_INTERNAL, false);
+attachVolume(MediaStore.VOLUME_INTERNAL, /* validate */ false);
 for (String volumeName : getExternalVolumeNames()) {
-    attachVolume(volumeName, false);
+    attachVolume(volumeName, /* validate */ false);
 }
 ```
 
@@ -237,18 +241,31 @@ scanner为每个Path维护引用计数与ReentrantLock，进入目录时获取�
 
 ## 47. Scan的四个主阶段
 
+以下是 `packages/providers/MediaProvider/src/com/android/providers/media/scan/ModernMediaScanner.java:323-348` 中 `ModernMediaScanner.Scan.run()` 的连续原文。单文件且恰好扫描到一个ID时跳过对账清理，是为了避免把不在本次单文件范围内的数据库行误删；`durationMillis` 只在需要记录整次扫描指标时计算。
+
 ```java
+@Override
 public void run() {
+    final long startTime = SystemClock.elapsedRealtime();
+
+    // First, scan everything that should be visible under requested
+    // location, tracking scanned IDs along the way
     walkFileTree();
 
+    // Second, reconcile all items known in the database against all the
+    // items we scanned above
     if (mSingleFile && mScannedIds.size() == 1) {
-        // 单文件已确认时可跳过清理
+        // We can safely skip this step if the scan targeted a single
+        // file which we scanned above
     } else {
         reconcileAndClean();
     }
 
+    // Third, resolve any playlists that we scanned
     resolvePlaylists();
+
     if (!mSingleFile) {
+        final long durationMillis = SystemClock.elapsedRealtime() - startTime;
         Metrics.logScan(mVolumeName, mReason, mFileCount, durationMillis,
                 mInsertCount, mUpdateCount, mDeleteCount);
     }
@@ -347,18 +364,23 @@ scanner只处理`generation_modified > startGeneration`的playlist，然后重�
 
 ## 70. schema transaction怎样写generation
 
+以下连续摘自 `DatabaseHelper.beginTransactionInternal()`。开头的嵌套事务检查不可省略：该 helper 用 ThreadLocal 记录单次事务状态，不支持调用方在同一线程中再开一层。
+
 ```java
 private void beginTransactionInternal() {
+    if (mTransactionState.get() != null) {
+        throw new IllegalStateException("Nested transactions not supported");
+    }
     mTransactionState.set(new TransactionState());
+
     final SQLiteDatabase db = super.getWritableDatabase();
     mSchemaLock.readLock().lock();
     db.beginTransaction();
     db.execSQL("UPDATE local_metadata SET generation=generation+1;");
 }
-
-// INSERT会强制generation_added与generation_modified取当前generation；
-// UPDATE会强制generation_modified取当前generation，并保留generation_added。
 ```
+
+后续插入路径会把 `generation_added` 与 `generation_modified` 写为本次generation；更新路径只推进modified，保留added。这是同一文件其他方法的规则，不属于上面的 `beginTransactionInternal()` 函数体。
 
 调用者传入的两个generation列会被SQLiteQueryBuilder移除，不能伪造同步游标。
 
@@ -457,10 +479,14 @@ sequenceDiagram
     DB->>T: _INSERT/_UPDATE/_DELETE scalar callback
     T->>T: 聚合typed/Files/Downloads/external URI
     DB-->>P: commit
-    P->>T: 执行blocking任务（如发布后scan）
-    P-->>C: 操作返回
-    T->>F: 批量notifyChange
-    F->>B: quota/thumbnail/SAF/URI grant等后台副作用
+    P->>P: 同步执行blocking任务（如发布后scan）
+    P->>F: 排入批量notifyChange任务
+    par 调用方收到返回
+        P-->>C: 操作返回（不等待F完成）
+    and ForegroundThread可并行执行
+        F->>F: 批量notifyChange
+        F->>B: 通知分发完后才排后台副作用
+    end
 ```
 
 ## 92. SQL trigger把底层变化变成Java事件
@@ -479,9 +505,42 @@ listener在事务内把URI按NOTIFY_INSERT/UPDATE/DELETE收进ThreadLocal Transa
 
 图片通知Images item和Files item；音频还通知genres、playlists、artists、albums聚合；download再通知Downloads；具体外部volume还递归扩展到synthetic external。Observer只监听单一collection可能错过其依赖的聚合变化。
 
-## 96. notifyChange发生在调用返回之后
+## 96. notifyChange入队早于返回，执行可与返回交错
 
-事务提交后，blockingTasks先在当前线程执行；notifyChanges随后投递ForegroundThread。ContentResolver写操作已经返回时，observer callback可能尚未到达。这是异步失效信号，不是写入完成的同步ack。
+事务提交后，`blockingTasks`先在当前线程执行；然后`endTransactionInternal()`把通知任务提交给ForegroundThread，**并不等待该线程跑完**。因此提交任务发生在数据库调用栈返回之前，但ForegroundThread可能抢先开始并调用`notifyChangeInternal()`，也可能在调用方已收到返回后才开始。两种顺序都不能仅凭源码排除；唯一受代码顺序保证的是“事务成功结束→blockingTasks执行→通知任务入队”，以及通知分发完才从该任务里投递backgroundTasks。
+
+以下是`packages/providers/MediaProvider/src/com/android/providers/media/DatabaseHelper.java:515-540`连续源码（截于`endTransactionInternal()`的外层闭括号之前）；`execute()`只提交Runnable，后面没有等待其完成的future/join：
+
+```java
+final SQLiteDatabase db = super.getWritableDatabase();
+db.endTransaction();
+mSchemaLock.readLock().unlock();
+
+if (state.successful) {
+    for (int i = 0; i < state.blockingTasks.size(); i++) {
+        state.blockingTasks.get(i).run();
+    }
+
+    // We carefully "phase" our two sets of work here to ensure that we
+    // completely finish dispatching all change notifications before we
+    // process background tasks, to ensure that the background work
+    // doesn't steal resources from the more important foreground work
+    ForegroundThread.getExecutor().execute(() -> {
+        for (int i = 0; i < state.notifyChanges.size(); i++) {
+            notifyChangeInternal(state.notifyChanges.valueAt(i),
+                    state.notifyChanges.keyAt(i));
+        }
+
+        // Now that we've finished with all our important work, we can
+        // finally kick off any internal background tasks
+        for (int i = 0; i < state.backgroundTasks.size(); i++) {
+            BackgroundThread.getExecutor().execute(state.backgroundTasks.get(i));
+        }
+    });
+}
+```
+
+所以ContentResolver写操作返回，证明同步数据库操作及blockingTasks已走完，不证明observer callback已经送达；反过来，也不能说callback必然晚于该返回。通知是异步失效信号，不是写入完成的同步ack。
 
 ## 97. background副作用更晚
 
@@ -581,7 +640,7 @@ cd /Users/ninebot/androidSource && sed -n '1048,1165p' packages/providers/MediaP
 cd /Users/ninebot/androidSource && sed -n '470,645p' packages/providers/MediaProvider/src/com/android/providers/media/DatabaseHelper.java && sed -n '850,970p' packages/providers/MediaProvider/src/com/android/providers/media/util/SQLiteQueryBuilder.java
 ```
 
-找出事务generation+1、insert/update列注入、提交后notify聚合；再回答delete为何没有generation tombstone，以及成功no-op事务为何可能产生编号空洞。
+找出事务generation+1、insert/update列注入、提交后notify聚合；分别画“ForegroundThread先执行通知、后收到Provider返回”和“先收到返回、后执行通知”两条合法时序。再回答delete为何没有generation tombstone，以及成功no-op事务为何可能产生编号空洞。
 
 ## 116. 四个练习应得到的答案
 

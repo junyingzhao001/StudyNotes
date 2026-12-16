@@ -4,7 +4,7 @@
 
 ## 1. 本章先解决什么问题
 
-按下Home键或系统开机后，谁选择桌面应用？Launcher3进程里的第一个初始化入口是谁？`LauncherAppState`是不是`Application`？桌面View出现与图标数据加载完成是不是同一个时刻？本章先建立全景，后续49章再逐个拆解数据库、模型、图标、Widget、拖拽和Quickstep。
+按下Home键或系统开机后，谁选择桌面应用？Launcher3进程里的第一个初始化入口是谁？`LauncherAppState`是不是`Application`？桌面View出现与图标数据加载完成是不是同一个时刻？本章先建立全景，后续第502—527章继续拆解Launcher3与Quickstep的若干主链。原计划曾把第501—550章全排为Launcher专题，但现有文章从第528章起转向其他主题；阅读后续内容应以README的实际标题为准。
 
 ## 2. 学完应能回答的五个问题
 
@@ -53,14 +53,16 @@ flowchart TD
 
 ## 9. AOSP手持产品通常选择Quickstep
 
-本地`build/make/target/product/handheld_system_ext.mk`明确把`Launcher3QuickStep`加入`PRODUCT_PACKAGES`。这是通用手机/平板产品基线的证据；具体厂商产品仍可覆盖，因此应说“AOSP handheld配置选择”，不能说“所有Android 11设备都选择”。
+本地`build/make/target/product/handheld_system_ext.mk`明确把`Launcher3QuickStep`加入`PRODUCT_PACKAGES`。下面逐字摘取第24—30行；末尾仍有反斜线，说明后面还有包名，不能把这段当作完整产品清单。这是通用手机/平板产品基线的证据；具体厂商产品仍可覆盖，因此应说“AOSP handheld配置选择”，不能说“所有Android 11设备都选择”。
 
 ```make
 PRODUCT_PACKAGES += \
     Launcher3QuickStep \
     Provision \
     Settings \
-    SystemUI
+    StorageManager \
+    SystemUI \
+    WallpaperCropper \
 ```
 
 ## 10. 普通与Quickstep的HOME Activity不同
@@ -73,14 +75,16 @@ PRODUCT_PACKAGES += \
 
 ## 12. HOME入口的最小合同
 
-主Activity使用`ACTION_MAIN`、`CATEGORY_HOME`和`CATEGORY_DEFAULT`：
+主Activity成为HOME候选所需的关键条目是`ACTION_MAIN`、`CATEGORY_HOME`和`CATEGORY_DEFAULT`。以下是普通变体`packages/apps/Launcher3/AndroidManifest.xml:57-63`的完整连续filter；另外两项`MONKEY`、`LAUNCHER_APP`也确实存在，但不是这三个HOME关键条目的替代品：
 
 ```xml
-<intent-filter>
-    <action android:name="android.intent.action.MAIN" />
-    <category android:name="android.intent.category.HOME" />
-    <category android:name="android.intent.category.DEFAULT" />
-</intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.MONKEY"/>
+                <category android:name="android.intent.category.LAUNCHER_APP" />
+            </intent-filter>
 ```
 
 这表示它是HOME候选，不表示它天然就是当前默认桌面。
@@ -99,7 +103,7 @@ PackageManager的Intent解析、用户当前默认选择以及Android 11的HOME 
 
 ## 16. 服务端会先解析再显式启动
 
-核心顺序可简化为：
+核心顺序可简化为下面的**教学伪代码**；真实实现还处理解析失败、display与启动结果，不能把省略号行当作逐字源码：
 
 ```java
 homeIntent = mService.getHomeIntent();
@@ -138,18 +142,25 @@ mService.getActivityStartController().startHomeActivity(...);
 
 ## 23. LauncherProvider声明自己是首个主进程组件
 
-`LauncherProvider.onCreate()`中的注释写明Provider在Launcher主进程全生命周期存在并作为首个组件创建；实现只执行主进程初始化，没有立刻打开数据库：
+`LauncherProvider.onCreate()`中的注释写明Provider在Launcher主进程全生命周期存在并作为首个组件创建。`packages/apps/Launcher3/src/com/android/launcher3/LauncherProvider.java:124-134`的完整连续实现还包含Studio构建的调试日志分支；它仍没有打开数据库：
 
 ```java
-public boolean onCreate() {
-    MainProcessInitializer.initialize(getContext().getApplicationContext());
-    return true;
-}
+    @Override
+    public boolean onCreate() {
+        if (FeatureFlags.IS_STUDIO_BUILD) {
+            Log.d(TAG, "Launcher process started");
+        }
+
+        // The content provider exists for the entire duration of the launcher main process and
+        // is the first component to get created.
+        MainProcessInitializer.initialize(getContext().getApplicationContext());
+        return true;
+    }
 ```
 
 ## 24. Provider创建不等于数据库已打开
 
-`mOpenHelper`在`createDbIfNotExists()`里惰性创建，query/insert/update等数据访问才触发。看到Provider已经onCreate，最多证明主进程初始化执行过，不能证明favorites表已经加载完成。
+`mOpenHelper`在`createDbIfNotExists()`里惰性创建，query/insert/update等数据访问以及需要数据库的`call()`才触发。看到Provider已经onCreate，最多证明主进程初始化执行过，不能证明favorites表已经加载完成；Studio日志分支同样不能证明数据库已打开。
 
 ## 25. MainProcessInitializer支持资源替换
 
@@ -253,17 +264,31 @@ Framework Activity基础初始化先完成，然后`LauncherAppState.getInstance
 
 ## 45. MainThreadInitializedObject怎样保证主线程创建
 
-调用者若在main looper，直接执行provider；若在其他线程，就向`MAIN_EXECUTOR`提交并同步`get()`等待：
+先排除`PreviewContext`，并且只有缓存`mValue == null`时才创建。普通路径中，主Looper通过`TraceHelper.allowIpcs`执行provider；后台线程把`get()`提交到`MAIN_EXECUTOR`并等待。下面是`packages/apps/Launcher3/src/com/android/launcher3/util/MainThreadInitializedObject.java`的连续原文：
 
 ```java
-if (Looper.myLooper() == Looper.getMainLooper()) {
-    mValue = mProvider.get(context.getApplicationContext());
-} else {
-    return MAIN_EXECUTOR.submit(() -> get(context)).get();
+public T get(Context context) {
+    if (context instanceof PreviewContext) {
+        return ((PreviewContext) context).getObject(this, mProvider);
+    }
+
+    if (mValue == null) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            mValue = TraceHelper.allowIpcs("main.thread.object",
+                    () -> mProvider.get(context.getApplicationContext()));
+        } else {
+            try {
+                return MAIN_EXECUTOR.submit(() -> get(context)).get();
+            } catch (InterruptedException|ExecutionException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    return mValue;
 }
 ```
 
-因此“任意线程可调用”不等于“任意线程构造”。
+因此“任意线程可调用”不等于“任意线程构造”；预览环境则有意维护独立实例，不能简单套用进程单例说法。
 
 ## 46. 后台首次get可能阻塞
 
@@ -568,7 +593,7 @@ Launcher3全测试树约有152个`@Test`命中，但分散在Model、数据库�
 
 ## 118. 易错理解三：Provider启动就完成数据库加载
 
-不准确。Provider onCreate只初始化主进程，数据库helper在首次真实数据访问时惰性创建，workspace完整读取又在LoaderTask中进行。
+不准确。Provider `onCreate()`可打印Studio调试日志并初始化主进程，但不会创建数据库helper；后者在首次需要数据库的数据访问或`call()`时惰性创建，workspace完整读取又在LoaderTask中进行。
 
 ## 119. 易错理解四：onCreate返回就能看到完整桌面
 

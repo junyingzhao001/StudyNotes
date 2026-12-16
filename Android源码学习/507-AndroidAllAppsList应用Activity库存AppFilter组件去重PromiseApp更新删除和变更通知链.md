@@ -36,6 +36,17 @@ flowchart TD
 
 初始容量42只是减少常见扩容，并非数量限制。字段public意味着调用者能遍历甚至修改，正确性依赖MODEL_EXECUTOR和代码约定。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/model/AllAppsList.java`）：
+
+```java
+public static final int DEFAULT_APPLICATIONS_NUMBER = 42;
+
+/** The list off all apps. */
+public final ArrayList<AppInfo> data = new ArrayList<>(DEFAULT_APPLICATIONS_NUMBER);
+```
+
+`42`传给`ArrayList`构造器的是初始容量，不是最多可显示42个应用；后续`add()`仍可扩容。
+
 ## 6. AllAppsList没有synchronized方法
 
 与BgDataModel不同，它自身不普遍加锁。Loader和ModelUpdateTask通常在串行MODEL_EXECUTOR访问；个别任务显式`synchronized(apps)`是局部协议。

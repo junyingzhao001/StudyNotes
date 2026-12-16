@@ -275,11 +275,26 @@ checked wrapper 对 env、address、capacity 做通用描述，源码注释说�
 
 ## 54. MonitorEnter 的双层行为
 
-对象非空时，checked wrapper 先让 `JNIEnvExt::RecordMonitorEnter` 记录本次 JNI 会话持有的 monitor，再调用基础 `MonitorEnter` 真正加锁。记录表用于诊断，真正的 Java monitor 语义仍由 ART monitor 实现负责。
+对象非空时，checked wrapper **先记一次入锁尝试**，再调用基础 `MonitorEnter` 真正加锁。下面是 `art/runtime/jni/check_jni.cc` 中 `CheckJNI::MonitorEnter` 的连续原文；注意记录发生在基础调用及其返回值判断之前：
+
+```cpp
+    if (sc.Check(soa, true, "EL", args)) {
+      if (obj != nullptr) {
+        down_cast<JNIEnvExt*>(env)->RecordMonitorEnter(obj);
+      }
+      JniValueType result;
+      result.i = baseEnv(env)->MonitorEnter(env, obj);
+```
+
+`locked_objects_` 是供 CheckJNI 诊断 JNI 会话配对的账，不是“底层锁已经成功持有”的实时镜像。基础实现还有返回 `JNI_ERR` 的分支；包装器并未在失败时回滚刚才的 `RecordMonitorEnter`。正常成功路径中，真正的 Java monitor 语义仍由基础实现负责。
 
 ## 55. MonitorExit 为什么允许 pending exception
 
-清理路径必须能在异常挂起时释放 monitor，所以 wrapper 带 `kFlag_ExcepOkay`。它先用 `CheckMonitorRelease` 检查当前 JNI 会话是否持有该对象，再调用基础 `MonitorExit`。异常存在不等于可以释放任意未持有 monitor。
+清理路径必须能在异常挂起时释放 monitor，所以 wrapper 带 `kFlag_ExcepOkay`。它先调用 `CheckMonitorRelease` 更新诊断账，再调用基础 `MonitorExit`。
+
+`CheckMonitorRelease` 首先按“当前 frame + **同一个 jobject 句柄**”找精确记录并删除。若找不到，就遍历已有记录，按解码后的底层对象比较；一旦找到相同对象，便报“不是在这里加的锁”。这通常是跨 JNI 会话释放，也可能是同一会话改用了指向同一对象的另一句柄，不能只凭报错文案断定 frame 不同。
+
+如果诊断账里完全没有对应对象，这个检查本身不会报错；真正未持有 monitor 等错误仍由基础 `MonitorExit` 处理。而且删记录早于底层解锁，不能反推“诊断账删掉”就表示解锁成功。
 
 ## 56. “当前 JNI 会话”比线程更细
 
@@ -287,7 +302,7 @@ checked wrapper 对 env、address、capacity 做通用描述，源码注释说�
 
 ## 57. 返回 Java 前的泄漏检查
 
-`CheckNoHeldMonitors` 会在 JNI 方法结束时发现仍由当前 session 持有的 monitor；同一收口还确认 `critical_` 计数归零。这样“忘记 release”不会等到不可解释的死锁才暴露。
+`CheckNoHeldMonitors` 会在 JNI 方法结束时检查当前 session 的 monitor 登记是否仍未清空；同一收口还确认 `critical_` 计数归零。它能尽早发现常见的“忘记 release”，但依第54节的入锁登记顺序，登记不等于底层加锁成功。
 
 ## 58. AbortHook 下为何还要修记录
 
@@ -608,7 +623,7 @@ rg -n 'class GuardedCopy|kRedZoneSize|CreateGuardedPACopy|ReleaseGuardedPACopy|F
 
 ## 117. 复读时发现并修正的易混点
 
-第一，`warnonly` 在本版本被忽略；第二，通用深检查只在 entry，exit 主要服务 trace；第三，512 字节是前后红区合计；第四，critical 超时使用 CPU 时间；第五，AbortHook 是测试钩子；第六，ForceCopy 的 guarded 路径位于 checked wrappers。以上均已按 r48 调用点重写。
+第一，`warnonly` 在本版本被忽略；第二，通用深检查只在 entry，exit 主要服务 trace；第三，512 字节是前后红区合计；第四，critical 超时使用 CPU 时间；第五，AbortHook 是测试钩子；第六，ForceCopy 的 guarded 路径位于 checked wrappers；第七，monitor 的诊断账在基础加锁/解锁调用之前更新，不能把记录等同于已成功持有或释放的底层锁。以上均已按 r48 调用点重写。
 
 ## 118. 仍需保留的边界
 

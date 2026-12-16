@@ -76,21 +76,39 @@ r48的`getMinimumSignatureSchemeVersionForTargetSdk()`规定target R及以上至
 
 ```java
 private static PackageParser.SigningDetails verifySignatures(String apkPath,
-        int minSignatureSchemeVersion, boolean verifyFull)
+        @SignatureSchemeVersion int minSignatureSchemeVersion, boolean verifyFull)
         throws PackageParserException {
+
+    if (minSignatureSchemeVersion > SignatureSchemeVersion.SIGNING_BLOCK_V4) {
+        // V3 and before are older than the requested minimum signing version
+        throw new PackageParserException(INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                "No signature found in package of version " + minSignatureSchemeVersion
+                        + " or newer for package " + apkPath);
+    }
+
+    // first try v4
     try {
         return verifyV4Signature(apkPath, minSignatureSchemeVersion, verifyFull);
     } catch (SignatureNotFoundException e) {
+        // not signed with v4, try older if allowed
         if (minSignatureSchemeVersion >= SignatureSchemeVersion.SIGNING_BLOCK_V4) {
             throw new PackageParserException(INSTALL_PARSE_FAILED_NO_CERTIFICATES,
                     "No APK Signature Scheme v4 signature in package " + apkPath, e);
         }
     }
+
+    if (minSignatureSchemeVersion > SignatureSchemeVersion.SIGNING_BLOCK_V3) {
+        // V3 and before are older than the requested minimum signing version
+        throw new PackageParserException(INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                "No signature found in package of version " + minSignatureSchemeVersion
+                        + " or newer for package " + apkPath);
+    }
+
     return verifyV3AndBelowSignatures(apkPath, minSignatureSchemeVersion, verifyFull);
 }
 ```
 
-V3、V2也使用同样结构。关键不是try/catch本身，而是只捕获`SignatureNotFoundException`来降级；发现高版block但内容无效会被包装成解析失败，不会回退到攻击者保留下来的低版签名。
+V3、V2也使用“未找到对应签名才尝试低版”的结构。这里容易漏掉两道显式门禁：最低版本若高于V4会立即拒绝；V4不存在时，若最低版本又高于V3，也不会再进V3及以下。关键是仅捕获`SignatureNotFoundException`来降级；高版本签名存在但内容无效会解析失败，不会回退到攻击者保留下来的低版签名。
 
 ## 15. “高版本签名坏了”不等于“没有高版本签名”
 
@@ -211,17 +229,38 @@ façade把当前cert chain转换为`signatures`；若有PoR，则按顺序为每
 ## 44. 第二段关键源码：能力检查是有方向的
 
 ```java
-public boolean checkCapability(SigningDetails oldDetails, int flags) {
-    if (this == UNKNOWN || oldDetails == UNKNOWN) return false;
+public boolean checkCapability(SigningDetails oldDetails, @CertCapabilities int flags) {
+    if (this == UNKNOWN || oldDetails == UNKNOWN) {
+        return false;
+    }
     if (oldDetails.signatures.length > 1) {
+
+        // multiple-signer packages cannot rotate signing certs, so we must have an exact
+        // match, which also means all capabilities are granted
         return signaturesMatchExactly(oldDetails);
     } else {
+
+        // we may have signing certificate rotation history, check to see if the oldDetails
+        // was one of our old signing certificates, and if we grant it the capability it's
+        // requesting
         return hasCertificate(oldDetails.signatures[0], flags);
     }
 }
+```
 
+`checkCapability()`委托给`hasCertificate()`；下面是同一`SigningDetails`类中另一处不连续的内部方法摘录，不能把两段当作相邻源码：
+
+```java
 private boolean hasCertificateInternal(Signature signature, int flags) {
+    if (this == UNKNOWN) {
+        return false;
+    }
+
+    // only single-signed apps can have pastSigningCertificates
     if (hasPastSigningCertificates()) {
+
+        // check all past certs, except for the current one, which automatically gets all
+        // capabilities, since it is the same as the current signature
         for (int i = 0; i < pastSigningCertificates.length - 1; i++) {
             if (pastSigningCertificates[i].equals(signature)) {
                 if (flags == PAST_CERT_EXISTS
@@ -231,11 +270,14 @@ private boolean hasCertificateInternal(Signature signature, int flags) {
             }
         }
     }
+
+    // not in previous certs signing history, just check the current signer and make sure
+    // we are singly-signed
     return signatures.length == 1 && signatures[0].equals(signature);
 }
 ```
 
-应读成“this这个较新/当前身份是否在历史中找到old，并授予所请求的全部flags”。当前signer不查历史flags，天然拥有全部能力；参数左右交换会改变语义。
+应读成“this这个较新/当前身份是否在历史中找到old，并授予所请求的全部flags”。`UNKNOWN`直接失败，多签名包不能走证书轮换链而要精确匹配；单签名当前证书不查历史flags，天然拥有全部能力。参数左右交换会改变语义。
 
 ## 45. hasAncestorOrSelf只问血缘不问能力
 
@@ -331,28 +373,45 @@ flowchart TD
 
 ## 64. 第三段关键源码：升级与回滚是两个方向
 
+下面是`PackageManagerServiceUtils.verifySignatures()`中“已有包签名”分支的原文摘录；`matchSignatureInSystem()`是另一个重要兜底，不能在压缩示意里省掉。
+
 ```java
 boolean match = parsedSignatures.checkCapability(
         pkgSetting.signatures.mSigningDetails,
-        SigningDetails.CertCapabilities.INSTALLED_DATA)
-        || pkgSetting.signatures.mSigningDetails.checkCapability(
-                parsedSignatures,
-                SigningDetails.CertCapabilities.ROLLBACK);
+        PackageParser.SigningDetails.CertCapabilities.INSTALLED_DATA)
+                || pkgSetting.signatures.mSigningDetails.checkCapability(
+                        parsedSignatures,
+                        PackageParser.SigningDetails.CertCapabilities.ROLLBACK);
 if (!match && compareCompat) {
-    match = matchSignaturesCompat(packageName, pkgSetting.signatures, parsedSignatures);
+    match = matchSignaturesCompat(packageName, pkgSetting.signatures,
+            parsedSignatures);
+    compatMatch = match;
 }
 if (!match && compareRecover) {
-    match = matchSignaturesRecover(packageName,
-            pkgSetting.signatures.mSigningDetails, parsedSignatures,
-            SigningDetails.CertCapabilities.INSTALLED_DATA)
-            || matchSignaturesRecover(packageName, parsedSignatures,
-                    pkgSetting.signatures.mSigningDetails,
-                    SigningDetails.CertCapabilities.ROLLBACK);
+    match = matchSignaturesRecover(
+            packageName,
+            pkgSetting.signatures.mSigningDetails,
+            parsedSignatures,
+            PackageParser.SigningDetails.CertCapabilities.INSTALLED_DATA)
+                    || matchSignaturesRecover(
+                            packageName,
+                            parsedSignatures,
+                            pkgSetting.signatures.mSigningDetails,
+                            PackageParser.SigningDetails.CertCapabilities.ROLLBACK);
 }
-if (!match) throw new PackageManagerException(INSTALL_FAILED_UPDATE_INCOMPATIBLE, ...);
+
+if (!match && isApkVerificationForced(disabledPkgSetting)) {
+    match = matchSignatureInSystem(pkgSetting, disabledPkgSetting);
+}
+
+if (!match) {
+    throw new PackageManagerException(INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+            "Package " + packageName +
+            " signatures do not match previously installed version; ignoring!");
+}
 ```
 
-第一项是正常前进，第二项是受授权回退；compat/recover是旧数据格式迁移补救。左右对象和能力flag不能交换后仍解释成同一件事。
+第一项是正常前进，第二项是受授权回退；compat/recover是旧数据格式迁移补救。启用特定系统包校验条件时，还会对照`/system`里的身份。左右对象和能力flag不能交换后仍解释成同一件事；`compatMatch`也会记录旧格式兼容匹配的结果，不能把它当作无状态的布尔尝试。
 
 ## 65. compat处理旧版扁平证书链
 

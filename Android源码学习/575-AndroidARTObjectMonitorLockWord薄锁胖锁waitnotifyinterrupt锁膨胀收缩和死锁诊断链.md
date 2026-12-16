@@ -252,13 +252,19 @@ quick入口`artLockObjectFromCode()`先对null抛NPE，再调用`obj->MonitorEnt
 
 争抢线程即将用`ScopedThreadSuspension(kBlocked)`放弃mutator lock，GC可能取得独占权并扫描Monitor。如果它先暂停、后计数，GC会误以为Monitor无人使用而deflate。代码在仍持mutator shared lock时先原子加一，相当于给本次未来使用立一枚pin；拿到monitor mutex、恢复runnable并完成字段更新后才减。
 
-## 47. `monitor_enter_object`为什么是诊断协议的一部分
+## 47. `monitor_enter_object`为什么不只是诊断字段
 
-阻塞前线程把目标对象写入`Thread::monitor_enter_object_`，拿到锁后清空。线程转储看到`kBlocked`或`kWaitingForLockInflation`时，便能读出正在争抢哪个对象，再查owner ID。这不是队列节点，也不授予对象可达性之外的新权限；它是将“线程状态”补成可解释等待边的诊断字段。
+阻塞前线程把目标对象写入`Thread`的`tlsPtr_.monitor_enter_object`，拿到锁后清空；薄锁膨胀时也在放弃mutator shared lock前设置它。线程转储看到`kBlocked`或`kWaitingForLockInflation`时，可借此读出正在争抢哪个对象，再查owner ID。但它**不只是**诊断字段：`Thread::VisitRoots()`明确把它作为线程根交给GC访问。摘自`art/runtime/thread.cc`的对应语句：
 
-## 48. 阻塞期间为什么不能继续碰Monitor字段
+```cpp
+  visitor->VisitRootIfNonNull(&tlsPtr_.monitor_enter_object, RootInfo(kRootNativeStack, thread_id));
+```
 
-线程切到`kBlocked`后不再持mutator shared lock，GC可能运行并改变对象引用。源码把真正可能阻塞的`monitor_lock_.ExclusiveLock()`包在ScopedThreadSuspension中，醒后先恢复runnable，再写`owner_`、清诊断字段和减计数。此顺序让非runnable线程遵守“不可随意访问移动Java引用”的ART规则。
+因此，线程阻塞期间这个引用仍保持对象可达，并可由移动GC更新；不要把它误认为仅供打印的裸指针。它不是wait/wake队列节点，也不代替`num_waiters_`对native Monitor的保活计数：前者保护Java对象引用，后者阻止Monitor在等待/竞争期间被收缩。
+
+## 48. 阻塞期间哪些访问需要特别小心
+
+线程切到`kBlocked`后不再持mutator shared lock，GC可能运行并移动Java对象。源码仍允许在`ScopedThreadSuspension`内对native `monitor_lock_`执行`ExclusiveLock()`；真正要避免的是拿先前缓存的Java `Object*`当稳定地址，也不能随意操作依赖mutator锁保护的对象状态。竞争日志如需访问运行时对象，会临时用`ScopedObjectAccess`恢复相应访问条件。正常获得native mutex后先恢复runnable，再写`owner_`、清`monitor_enter_object`并减`num_waiters_`。读这里应区分“native锁操作仍可进行”与“移动GC下Java对象引用必须受根与访问协议保护”。
 
 ## 49. Monitor竞争回调为什么区分两种LockReason
 
@@ -274,7 +280,7 @@ quick入口`artLockObjectFromCode()`先对null抛NPE，再调用`obj->MonitorEnt
 
 ## 52. 成功获得fat锁的完成顺序
 
-阻塞式native mutex返回后，线程已恢复runnable；随后写`owner_=self`，必要时保存trace方法，结束等待trace，清`monitor_enter_object`，减`num_waiters_`，最后发`MonitorContendedLocked`。对Java语义而言真正互斥获取发生在native mutex获得处；后续字段让运行时状态与诊断面收敛。
+阻塞式native mutex先在`ScopedThreadSuspension(kBlocked)`内部返回；若启用竞争采样，代码还可能在这个作用域里读取日志元数据，并用`ScopedObjectAccess`临时恢复需要的对象访问。离开作用域恢复runnable后，才写`owner_=self`，必要时保存trace方法，结束等待trace，清`monitor_enter_object`，减`num_waiters_`，最后发`MonitorContendedLocked`。对Java互斥而言，native mutex获得是关键时点；对“线程已恢复runnable”和诊断字段齐备而言，则是后续时点，不能把它们压成同一个瞬间。
 
 ## 53. thin unlock的两条分支
 
@@ -639,9 +645,9 @@ rg -n 'MonitorIdToOffset|OffsetToMonitorId|LookupMonitor|DeflateMonitors' "$POOL
 
 先读`lock_word.h`位图与GetState，再读Object.java的hash/wait入口和`mirror/object.cc::IdentityHashCode`；随后读`monitor.h`字段，按Install/Inflate、MonitorEnter、Unlock、Wait、Notify、Deflate顺序进入`monitor.cc`。理解生命周期后再读MonitorPool，最后读FetchState、VisitLocks、MonitorInfo。不要一上来从Thread dump倒推所有并发不变量，那会把诊断近似值错当真相。
 
-## 117. 复读后专门修正的七处表述
+## 117. 复读后专门修正的八处表述
 
-第一，最初若说“fat的28位是压缩指针”不完整，64位是合成池offset ID。第二，不能把`num_waiters_`译成wait set长度，它还含锁竞争者。第三，`monitor_lock_`是非递归Mutex，Java重入由owner/count模拟，不能把两种深度混为一谈。第四，Notify并不signal，最终unlock才signal至多一人；连续notify压wake头也改变实际signal次序，不能承诺FIFO。第五，中断异常虽在重夺锁前分配，Java观察仍在重夺后。第六，Deflate注释提next GC，但当前DeflateMonitors的同一Sweep会立即归池。第七，MonitorInfo只列wait set，不能据空列表排除wake或enter竞争。
+第一，最初若说“fat的28位是压缩指针”不完整，64位是合成池offset ID。第二，不能把`num_waiters_`译成wait set长度，它还含锁竞争者。第三，`monitor_lock_`是非递归Mutex，Java重入由owner/count模拟，不能把两种深度混为一谈。第四，Notify并不signal，最终unlock才signal至多一人；连续notify压wake头也改变实际signal次序，不能承诺FIFO。第五，中断异常虽在重夺锁前分配，Java观察仍在重夺后。第六，Deflate注释提next GC，但当前DeflateMonitors的同一Sweep会立即归池。第七，MonitorInfo只列wait set，不能据空列表排除wake或enter竞争。第八，`monitor_enter_object`还被`Thread::VisitRoots()`当作GC根，不能只说它用于诊断；阻塞期间可以操作native mutex，但不能把未受保护的Java对象裸地址当作稳定引用。
 
 ## 118. 本章自测题
 

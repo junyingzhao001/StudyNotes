@@ -61,16 +61,24 @@ target 28默认请求legacy；target 29可以用`requestLegacyExternalStorage=tr
 
 ## 11. `Environment.isExternalStorageLegacy()`真实判断
 
+以下连续摘自 `frameworks/base/core/java/android/os/Environment.java:1294-1310` 中 `isExternalStorageLegacy()` 的尾部。`AppOpsManager` 是走完两组 compat 特例后才获取的，不能把 `appOps` 当成无条件先存在的变量。
+
 ```java
 boolean defaultScopedStorage = Compatibility.isChangeEnabled(DEFAULT_SCOPED_STORAGE);
 boolean forceEnableScopedStorage = Compatibility.isChangeEnabled(
         FORCE_ENABLE_SCOPED_STORAGE);
+// if Scoped Storage is strictly enforced, the app does *not* have legacy storage access
+// Note: does not require packagename/uid as this is directly called from an app process
 if (isScopedStorageEnforced(defaultScopedStorage, forceEnableScopedStorage)) {
     return false;
 }
+// if Scoped Storage is strictly disabled, the app has legacy storage access
+// Note: does not require packagename/uid as this is directly called from an app process
 if (isScopedStorageDisabled(defaultScopedStorage, forceEnableScopedStorage)) {
     return true;
 }
+
+final AppOpsManager appOps = context.getSystemService(AppOpsManager.class);
 return appOps.checkOpNoThrow(AppOpsManager.OP_LEGACY_STORAGE,
         uid, context.getOpPackageName()) == AppOpsManager.MODE_ALLOWED;
 ```
@@ -139,23 +147,54 @@ FUSE daemon本身运行在MediaProvider包中。如果它再从FUSE上层读取�
 
 ## 27. 普通应用mount mode的真实分支
 
-```java
-final boolean hasRead = StorageManager.checkPermissionAndCheckOp(
-        mContext, false, 0, uid, packageName,
-        READ_EXTERNAL_STORAGE, OP_READ_EXTERNAL_STORAGE);
-final boolean hasWrite = StorageManager.checkPermissionAndCheckOp(
-        mContext, false, 0, uid, packageName,
-        WRITE_EXTERNAL_STORAGE, OP_WRITE_EXTERNAL_STORAGE);
+以下连续摘自 `frameworks/base/services/core/java/com/android/server/StorageManagerService.java:4307-4351`：它位于 `getMountMode()` 排除即时应用、系统服务等早期分支之后，用于计算普通应用 mount mode。`INSTALLER` 的 AppOp 要遍历同 UID 的所有包；末尾的 `READ/WRITE/DEFAULT` 还受 `OP_LEGACY_STORAGE` 与运行时权限联合控制。
 
-if (hasFull && hasWrite) return Zygote.MOUNT_EXTERNAL_FULL;
+```java
+final boolean hasRead = StorageManager.checkPermissionAndCheckOp(mContext, false, 0,
+        uid, packageName, READ_EXTERNAL_STORAGE, OP_READ_EXTERNAL_STORAGE);
+final boolean hasWrite = StorageManager.checkPermissionAndCheckOp(mContext, false, 0,
+        uid, packageName, WRITE_EXTERNAL_STORAGE, OP_WRITE_EXTERNAL_STORAGE);
+
+// We're only willing to give out broad access if they also hold
+// runtime permission; this is a firm CDD requirement
+final boolean hasFull = mIPackageManager.checkUidPermission(WRITE_MEDIA_STORAGE,
+        uid) == PERMISSION_GRANTED;
+if (hasFull && hasWrite) {
+    return Zygote.MOUNT_EXTERNAL_FULL;
+}
+
+// We're only willing to give out installer access if they also hold
+// runtime permission; this is a firm CDD requirement
+final boolean hasInstall = mIPackageManager.checkUidPermission(INSTALL_PACKAGES,
+        uid) == PERMISSION_GRANTED;
+boolean hasInstallOp = false;
+// OP_REQUEST_INSTALL_PACKAGES is granted/denied per package but vold can't
+// update mountpoints of a specific package. So, check the appop for all packages
+// sharing the uid and allow same level of storage access for all packages even if
+// one of the packages has the appop granted.
+for (String uidPackageName : packagesForUid) {
+    if (mIAppOpsService.checkOperation(
+            OP_REQUEST_INSTALL_PACKAGES, uid, uidPackageName) == MODE_ALLOWED) {
+        hasInstallOp = true;
+        break;
+    }
+}
 if ((hasInstall || hasInstallOp) && hasWrite) {
     return Zygote.MOUNT_EXTERNAL_INSTALLER;
 }
-boolean hasLegacy = mIAppOpsService.checkOperation(
-        OP_LEGACY_STORAGE, uid, packageName) == MODE_ALLOWED;
-if (hasLegacy && hasWrite) return Zygote.MOUNT_EXTERNAL_WRITE;
-if (hasLegacy && hasRead) return Zygote.MOUNT_EXTERNAL_READ;
-return Zygote.MOUNT_EXTERNAL_DEFAULT;
+
+// Otherwise we're willing to give out sandboxed or non-sandboxed if
+// they hold the runtime permission
+boolean hasLegacy = mIAppOpsService.checkOperation(OP_LEGACY_STORAGE,
+        uid, packageName) == MODE_ALLOWED;
+
+if (hasLegacy && hasWrite) {
+    return Zygote.MOUNT_EXTERNAL_WRITE;
+} else if (hasLegacy && hasRead) {
+    return Zygote.MOUNT_EXTERNAL_READ;
+} else {
+    return Zygote.MOUNT_EXTERNAL_DEFAULT;
+}
 ```
 
 注意`MANAGE_EXTERNAL_STORAGE`不在这个普通分支里把应用改成FULL；manager主要由FUSE/MediaProvider实时放宽。FULL保留给同时持有特权`WRITE_MEDIA_STORAGE`与write能力的进程。
@@ -297,16 +336,32 @@ override先启动线程，再最多轮询5次、每次1秒，等待native pointe
 
 ## 58. FUSE请求先做包私有路径硬边界
 
+以下连续摘自 `MediaProvider/jni/FuseDaemon.cpp`。UID来自FUSE请求；特殊的 `.nomedia` 和 `/storage/emulated` 分支与其他应用私有目录的拒绝逻辑同样重要。
+
 ```cpp
-static bool is_app_accessible_path(MediaProviderWrapper* mp,
-        const string& path, uid_t uid) {
-    if (uid < AID_APP_START) return true;
-    if (path == "/storage/emulated") return false;
+static bool is_app_accessible_path(MediaProviderWrapper* mp, const string& path, uid_t uid) {
+    if (uid < AID_APP_START) {
+        return true;
+    }
+
+    if (path == "/storage/emulated") {
+        // Apps should never refer to /storage/emulated - they should be using the user-spcific
+        // subdirs, eg /storage/emulated/0
+        return false;
+    }
+
     std::smatch match;
     if (std::regex_match(path, match, PATTERN_OWNED_PATH)) {
         const std::string& pkg = match[1];
-        if (pkg == ".nomedia") return true;
-        if (!mp->IsUidForPackage(pkg, uid)) return false;
+        // .nomedia is not a valid package. .nomedia always exists in /Android/data directory,
+        // and it's not an external file/directory of any package
+        if (pkg == ".nomedia") {
+            return true;
+        }
+        if (!mp->IsUidForPackage(pkg, uid)) {
+            PLOG(WARNING) << "Invalid other package file access from " << pkg << "(: " << path;
+            return false;
+        }
     }
     return true;
 }
@@ -471,7 +526,23 @@ Provider在初始化时监听`OPSTR_MANAGE_EXTERNAL_STORAGE`。这使权限变�
 
 ## 93. redaction与READ_EXTERNAL_STORAGE正交
 
-一个应用可以有权读取图片像素，却无权读取原始地理位置；manager也不应自动被解释为位置permission。排障“文件能打开但EXIF GPS消失”应查ACCESS_MEDIA_LOCATION及ALLOW_MEDIA_LOCATION AppOp，而不是先怀疑FUSE损坏。
+一个应用可以有权读取图片像素，却无权读取原始地理位置；`MANAGE_EXTERNAL_STORAGE`**不会把**`ACCESS_MEDIA_LOCATION`的grant bit或相应AppOp自动设为允许。但不能因此推断manager从所有入口读到的字节都必然被遮盖：r48存在两条不同的打开路径。
+
+| 打开入口 | r48决定是否遮盖的关键分支 | manager但无`ACCESS_MEDIA_LOCATION`时 |
+| --- | --- | --- |
+| MediaStore content URI（`MediaProvider.openFileCommon`） | owner可直接免遮盖；非owner调用`isRedactionNeeded(uri)`，内部检查位置permission与AppOp | manager身份本身不在这段免遮盖条件中，仍**可能**得到遮盖后的文件；若URI要求original且需要遮盖，会抛异常 |
+| FUSE文件路径（`getRedactionRangesForFuse`） | `!isRedactionNeeded() || shouldBypassFuseRestrictions(false, path)`便返回空遮盖范围 | `shouldBypassFuseRestrictions()`把manager视为bypass，已获准访问的共享文件可能不遮盖，即便位置permission仍未grant |
+
+下面是FUSE路径的连续局部源码`packages/providers/MediaProvider/src/com/android/providers/media/MediaProvider.java:6415-6418`；`res`在前文初始化为空范围。manager bypass来自同文件`:6258-6260`，而URI入口的owner/遮盖判断在`:6041-6056`。不要把这三个位置拼成一个统一的`if`：
+
+```java
+if (!isRedactionNeeded()
+        || shouldBypassFuseRestrictions(/*forWrite*/ false, path)) {
+    return res;
+}
+```
+
+这里说的是**已通过前置路径访问门**的文件：manager仍不能据此访问其他应用的`Android/data`私有目录或根列表。排障“图片能打开但EXIF GPS消失”时，先记录入口是文件路径还是MediaStore URI，再查owner、`ACCESS_MEDIA_LOCATION`、对应AppOp与manager bypass；仅看grant或仅看FUSE日志都不足以推出最终字节。
 
 ## 94. SELF与SHELL有专门身份分支
 
@@ -527,7 +598,7 @@ vold对FUSE volume先杀仍引用该用户路径的进程，再卸载。注释�
 
 ## 107. 调试第三步：区分四种操作
 
-分别测试：路径是否能lookup、目录能否readdir、文件能否open、MediaStore行能否query/update/delete。每种操作走的Java方法、数据库条件与errno不同；“文件管理器里没显示”不能直接翻译成“内核禁止open”。
+分别测试：路径是否能lookup、目录能否readdir、文件路径能否open、MediaStore URI能否open及行能否query/update/delete。每种操作走的Java方法、数据库条件与errno不同；同一张照片经FUSE路径与content URI打开，redaction条件也可能不同。“文件管理器里没显示”不能直接翻译成“内核禁止open”。
 
 ## 108. 调试第四步：找进程与线程边界
 
@@ -580,13 +651,14 @@ cd /Users/ninebot/androidSource && rg -n "onVolumeChecking|onVolumeMount|startSe
 
 ```bash
 cd /Users/ninebot/androidSource && rg -n "isPrivatePackagePathNotOwnedByCaller|isDataOrObbPath|shouldBypassFuseRestrictions|isCallingPackageManager|is_app_accessible_path" packages/providers/MediaProvider/src/com/android/providers/media/MediaProvider.java packages/providers/MediaProvider/jni/FuseDaemon.cpp
+cd /Users/ninebot/androidSource && sed -n '6039,6058p' packages/providers/MediaProvider/src/com/android/providers/media/MediaProvider.java && sed -n '6251,6261p' packages/providers/MediaProvider/src/com/android/providers/media/MediaProvider.java && sed -n '6392,6420p' packages/providers/MediaProvider/src/com/android/providers/media/MediaProvider.java
 ```
 
-记录这些判断在方法中的先后顺序：其他包private与data/obb根拒绝发生在manager bypass之前；native lookup也先校验owned path的UID—package关系。顺序就是能力边界，不能只摘最后一个manager返回true。
+记录这些判断在方法中的先后顺序：其他包private与data/obb根拒绝发生在manager bypass之前；native lookup也先校验owned path的UID—package关系。再手算同一张非owner照片：caller是manager但无`ACCESS_MEDIA_LOCATION`，分别用FUSE路径和MediaStore URI打开，哪一条可能跳过遮盖、哪一条仍会看位置权限？顺序和入口共同决定能力边界，不能只摘最后一个manager返回true。
 
 ## 116. 四个练习应得到的结论
 
-练习一应得到“manifest是意图、AppOp是有效legacy投影”；练习二应得到“mount mode主要决定进程入口视图，manager由FUSE动态放宽”；练习三应得到“volume ready依赖用户态daemon握手”；练习四应得到“All Files Access覆盖广泛共享文件，但不覆盖其他应用private external目录和data/obb根遍历”。若结论不同，应回看是否混用了新Android版本源码。
+练习一应得到“manifest是意图、AppOp是有效legacy投影”；练习二应得到“mount mode主要决定进程入口视图，manager由FUSE动态放宽”；练习三应得到“volume ready依赖用户态daemon握手”；练习四应得到“All Files Access覆盖广泛共享文件，但不覆盖其他应用private external目录和data/obb根遍历；FUSE路径与MediaStore URI的redaction也要分开判”。若结论不同，应回看是否混用了新Android版本源码。
 
 ## 117. 十个常见误解速查
 

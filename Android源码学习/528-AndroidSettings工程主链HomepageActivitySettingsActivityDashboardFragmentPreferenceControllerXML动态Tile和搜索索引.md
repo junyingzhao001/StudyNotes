@@ -72,17 +72,17 @@ ActivityManager报告low-RAM时不添加ContextualCardsFragment，但TopLevelSet
 
 ## 14. TopLevelSettings的静态页面骨架来自XML
 
-`TopLevelSettings.getPreferenceScreenResId()`返回`R.xml.top_level_settings`。XML行主要提供key、标题、摘要、图标、顺序、目标Fragment，个别行再声明Controller：
+`TopLevelSettings.getPreferenceScreenResId()`返回`R.xml.top_level_settings`。下面是`packages/apps/Settings/res/xml/top_level_settings.xml:58-65`的连续原文；XML行主要提供key、标题、摘要、图标、顺序、目标Fragment，个别行再声明Controller：
 
 ```xml
-<Preference
-    android:key="top_level_display"
-    android:title="@string/display_settings"
-    android:summary="@string/summary_placeholder"
-    android:icon="@drawable/ic_homepage_display"
-    android:order="-80"
-    android:fragment="com.android.settings.DisplaySettings"
-    settings:controller="com.android.settings.display.TopLevelDisplayPreferenceController" />
+    <Preference
+        android:key="top_level_display"
+        android:title="@string/display_settings"
+        android:summary="@string/summary_placeholder"
+        android:icon="@drawable/ic_homepage_display"
+        android:order="-80"
+        android:fragment="com.android.settings.DisplaySettings"
+        settings:controller="com.android.settings.display.TopLevelDisplayPreferenceController"/>
 ```
 
 这段XML创建的是“显示”入口行；它不直接读取亮度、夜间模式或屏幕超时值。
@@ -101,7 +101,29 @@ DashboardFragment不会按标题或控件位置匹配Controller，而是调用`s
 
 ## 18. 首页为什么实现OnPreferenceStartFragmentCallback
 
-PreferenceFragmentCompat发现某行声明`android:fragment`后，会优先询问宿主回调如何打开。TopLevelSettings接管这个回调，从当前Preference提取fragment、extras和来源metrics类别，然后创建新的SubSettings Activity，而不是把目标Fragment替换进首页Activity的`main_content`。
+PreferenceFragmentCompat发现某行声明`android:fragment`后，会询问回调怎样打开。这里不能笼统说“首页宿主Activity接管”：`TopLevelSettings.getCallbackFragment()`明确返回自身，所以首页行的`onPreferenceStartFragment()`由TopLevelSettings处理；它从Preference提取fragment、extras和来源metrics类别，使用SubSettingLauncher启动新的SubSettings Activity，而不是把目标Fragment替换进首页Activity的`main_content`。
+
+源码位置：`packages/apps/Settings/src/com/android/settings/homepage/TopLevelSettings.java:78-94`。`return true`表示点击事件已被这个回调处理，不表示新Activity已绘制首帧。
+
+```java
+@Override
+public Fragment getCallbackFragment() {
+    return this;
+}
+
+@Override
+public boolean onPreferenceStartFragment(PreferenceFragmentCompat caller, Preference pref) {
+    new SubSettingLauncher(getActivity())
+            .setDestination(pref.getFragment())
+            .setArguments(pref.getExtras())
+            .setSourceMetricsCategory(caller instanceof Instrumentable
+                    ? ((Instrumentable) caller).getMetricsCategory()
+                    : Instrumentable.METRICS_CATEGORY_UNKNOWN)
+            .setTitleRes(-1)
+            .launch();
+    return true;
+}
+```
 
 ## 19. `SubSettingLauncher`是受约束的Intent Builder
 
@@ -175,23 +197,34 @@ Activity可改变Manifest组件enabled状态，并用静态`sTileBlacklist`立�
 
 当启动component不是实际SettingsActivity类时，`getIntent()`构造一个新的Intent，把Manifest解析出的Fragment类写进`EXTRA_SHOW_FRAGMENT`，同时把原Intent放入fragment arguments。目标Fragment因此仍可读取原action、data和extras，而宿主得到统一路由格式。
 
-## 33. Fragment切换前必须经过宿主的校验钩子
+## 33. Fragment切换是否校验取决于validate参数
 
-SettingsActivity的核心切换逻辑先调用`isValidFragment()`，基类实现会检查`SettingsGateway.ENTRY_FRAGMENTS`，再通过Utils创建目标并replace内容区：
+`SettingsActivity.switchToFragment()` 只有在 `validate=true` 时才调用 `isValidFragment()`；基类校验会检查 `SettingsGateway.ENTRY_FRAGMENTS`。不能把这段简化为“所有 Fragment 切换必定过白名单”。下面是`packages/apps/Settings/src/com/android/settings/SettingsActivity.java:570-589`的完整连续方法：通过门禁后，Utils创建目标并replace内容区，提交前还可能设置面包屑标题。
 
 ```java
-if (validate && !isValidFragment(fragmentName)) {
-    throw new IllegalArgumentException("Invalid fragment for this activity: "
-            + fragmentName);
+private Fragment switchToFragment(String fragmentName, Bundle args, boolean validate,
+        int titleResId, CharSequence title) {
+    Log.d(LOG_TAG, "Switching to fragment " + fragmentName);
+    if (validate && !isValidFragment(fragmentName)) {
+        throw new IllegalArgumentException("Invalid fragment for this activity: "
+                + fragmentName);
+    }
+    Fragment f = Utils.getTargetFragment(this, fragmentName, args);
+    FragmentTransaction transaction = getSupportFragmentManager().beginTransaction();
+    transaction.replace(R.id.main_content, f);
+    if (titleResId > 0) {
+        transaction.setBreadCrumbTitle(titleResId);
+    } else if (title != null) {
+        transaction.setBreadCrumbTitle(title);
+    }
+    transaction.commitAllowingStateLoss();
+    getSupportFragmentManager().executePendingTransactions();
+    Log.d(LOG_TAG, "Executed frag manager pendingTransactions");
+    return f;
 }
-Fragment f = Utils.getTargetFragment(this, fragmentName, args);
-FragmentTransaction transaction = getSupportFragmentManager().beginTransaction();
-transaction.replace(R.id.main_content, f);
-transaction.commitAllowingStateLoss();
-getSupportFragmentManager().executePendingTransactions();
 ```
 
-这里的校验是公开Settings入口的Fragment注入防线。需要注意，`SubSettings`覆写`isValidFragment()`并直接返回true；它在Manifest里没有intent-filter，供Settings内部的SubSettingLauncher下钻使用。不能把“基类有白名单”错误推广成每个子类都执行同一张表，也不能把SubSettings暴露成可接收任意外部类名的公共入口。
+在 `validate=true` 且使用基类实现的路径里，这个校验构成公开 Settings 入口的 Fragment 注入防线。需要注意，`SubSettings` 覆写 `isValidFragment()` 并直接返回 true；它在 Manifest 里没有 intent-filter，供 Settings 内部的 SubSettingLauncher 下钻使用。还要继续检查调用方是否传 `validate=false`，不能仅凭这个方法的存在就宣称所有调用路径都走同一张表，也不能把 SubSettings 当作可接收任意外部类名的公共入口。
 
 ## 34. `commitAllowingStateLoss()`不是业务事务提交
 
@@ -331,18 +364,36 @@ XML中的TimeoutListPreference有key、标题、entries、entryValues，却没�
 
 Controller在刷新时读取`Settings.System.SCREEN_OFF_TIMEOUT`，选择当前ListPreference值并应用设备策略；用户选择后写回SettingsProvider：
 
+以下连续摘自 `TimeoutPreferenceController.java` 的两个相邻方法。第一段保留了设备管理策略与用户限制的真实执行位置，避免把中间重要分支压缩成一行注释。
+
 ```java
+@Override
 public void updateState(Preference preference) {
-    final TimeoutListPreference timeoutListPreference =
-            (TimeoutListPreference) preference;
+    final TimeoutListPreference timeoutListPreference = (TimeoutListPreference) preference;
     final long currentTimeout = Settings.System.getLong(mContext.getContentResolver(),
             SCREEN_OFF_TIMEOUT, FALLBACK_SCREEN_TIMEOUT_VALUE);
     timeoutListPreference.setValue(String.valueOf(currentTimeout));
-    // 中间还会应用DevicePolicyManager与UserManager限制。
+    final DevicePolicyManager dpm =
+            (DevicePolicyManager) mContext.getSystemService(Context.DEVICE_POLICY_SERVICE);
+    if (dpm != null) {
+        final RestrictedLockUtils.EnforcedAdmin admin =
+                RestrictedLockUtilsInternal.checkIfMaximumTimeToLockIsSet(mContext);
+        final long maxTimeout =
+                dpm.getMaximumTimeToLock(null /* admin */, UserHandle.myUserId());
+        timeoutListPreference.removeUnusableTimeouts(maxTimeout, admin);
+    }
     updateTimeoutPreferenceDescription(timeoutListPreference,
             Long.parseLong(timeoutListPreference.getValue()));
+
+    final EnforcedAdmin admin = RestrictedLockUtilsInternal.checkIfRestrictionEnforced(
+            mContext, UserManager.DISALLOW_CONFIG_SCREEN_TIMEOUT,
+            UserHandle.myUserId());
+    if (admin != null) {
+        timeoutListPreference.removeUnusableTimeouts(0/* disable all*/, admin);
+    }
 }
 
+@Override
 public boolean onPreferenceChange(Preference preference, Object newValue) {
     try {
         int value = Integer.parseInt((String) newValue);

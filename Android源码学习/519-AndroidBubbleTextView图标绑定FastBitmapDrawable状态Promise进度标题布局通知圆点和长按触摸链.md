@@ -122,23 +122,32 @@ Workspace入口先`setTag(info)`，随后`applyPromiseState`从`getTag()`取回W
 
 ## 26. 绑定关键源码
 
+下面是 `BubbleTextView.java` 中两个方法的独立摘录。先 `setTag(info)` 再 `applyPromiseState(...)` 是同一绑定调用链中的真实顺序；第二段还说明标题与无障碍描述不是同一个字段。
+
 ```java
-public void applyFromWorkspaceItem(WorkspaceItemInfo info,
-        boolean promiseStateChanged) {
+public void applyFromWorkspaceItem(WorkspaceItemInfo info, boolean promiseStateChanged) {
     applyIconAndLabel(info);
     setTag(info);
-    if (promiseStateChanged || info.hasPromiseIconUi()) {
+    if (promiseStateChanged || (info.hasPromiseIconUi())) {
         applyPromiseState(promiseStateChanged);
     }
-    applyDotState(info, false);
-}
 
+    applyDotState(info, false /* animate */);
+}
+```
+
+```java
 private void applyIconAndLabel(ItemInfoWithIcon info) {
     FastBitmapDrawable iconDrawable = newIcon(getContext(), info);
     mDotParams.color = IconPalette.getMutedColor(info.bitmap.color, 0.54f);
+
     setIcon(iconDrawable);
     setText(info.title);
-    // 省略辅助描述分支
+    if (info.contentDescription != null) {
+        setContentDescription(info.isDisabled()
+                ? getContext().getString(R.string.disabled_app_label, info.contentDescription)
+                : info.contentDescription);
+    }
 }
 ```
 
@@ -384,16 +393,9 @@ top取View paddingTop，left用`(viewWidth-iconSize)/2`，再形成固定正方�
 
 ## 82. 图标隐藏关键源码
 
-```java
-public void setIconVisible(boolean visible) {
-    mIsIconVisible = visible;
-    if (!mIsIconVisible) {
-        resetIconScale();
-    }
-    Drawable icon = visible ? mIcon : new ColorDrawable(Color.TRANSPARENT);
-    applyCompoundDrawables(icon);
-}
+下面两个方法在文件中相邻，源码先定义 `setIcon`，再定义 `setIconVisible`；这不是说调用方必须按这个顺序调用。前者保存真实 `mIcon`，后者决定复合 Drawable 当前显示真实图标还是透明占位。
 
+```java
 private void setIcon(Drawable icon) {
     if (mIsIconVisible) {
         applyCompoundDrawables(icon);
@@ -402,6 +404,16 @@ private void setIcon(Drawable icon) {
     if (mIcon != null) {
         mIcon.setVisible(getWindowVisibility() == VISIBLE && isShown(), false);
     }
+}
+
+@Override
+public void setIconVisible(boolean visible) {
+    mIsIconVisible = visible;
+    if (!mIsIconVisible) {
+        resetIconScale();
+    }
+    Drawable icon = visible ? mIcon : new ColorDrawable(Color.TRANSPARENT);
+    applyCompoundDrawables(icon);
 }
 ```
 

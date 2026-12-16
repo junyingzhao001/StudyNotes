@@ -35,8 +35,8 @@ flowchart TD
     Q --> GATE["Record定位 + flags保护 + reason"]
     GATE --> BOOK["posted/enqueued/snoozed/group账收口"]
     BOOK --> EFFECT["声震灯、统计、Archive"]
-    BOOK --> CALLBACK["Listener removed + RankingUpdate"]
-    CALLBACK --> URI["回收通知URI授权"]
+    BOOK --> CALLBACK["先排队发送Listener removed + RankingUpdate"]
+    CALLBACK --> URI["后排队撤URI授权；不等Listener处理完成"]
     CALLBACK --> LOCAL["SystemUI移除或lifetime延长"]
 ```
 
@@ -91,20 +91,64 @@ Activity PendingIntent的creator user若启用separate profile challenge且仍�
 
 ## 16. 真正启动应用发生在SystemUI
 
+这里原来把三个文件/方法压成同一代码框，下面拆开按真实边界阅读。非Bubble点击在`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBarNotificationActivityStarter.java:410-437`尝试发送PendingIntent；若它是Bubble分支，调用者改为展开Bubble而不走这次`startNotificationIntent()`：
+
 ```java
-int launchResult = intent.sendAndReturnResult(
-        mContext, 0, fillInIntent, null, null, null, getActivityOptions(adapter));
-
-mClickNotifier.onNotificationClick(notificationKey, nv);
-
-// system_server中的NMS回调是另一条链
-cancelNotification(callingUid, callingPid, sbn.getPackageName(), sbn.getTag(),
-        sbn.getId(), Notification.FLAG_AUTO_CANCEL,
-        FLAG_FOREGROUND_SERVICE | FLAG_BUBBLE, false, r.getUserId(),
-        REASON_CLICK, nv.rank, nv.count, null);
+    private void startNotificationIntent(
+            PendingIntent intent,
+            Intent fillInIntent,
+            NotificationEntry entry,
+            View row,
+            boolean wasOccluded,
+            boolean isActivityIntent) {
+        RemoteAnimationAdapter adapter = mActivityLaunchAnimator.getLaunchAnimation(row,
+                wasOccluded);
+        mLogger.logStartNotificationIntent(entry.getKey(), intent);
+        try {
+            if (adapter != null) {
+                ActivityTaskManager.getService()
+                        .registerRemoteAnimationForNextActivityStart(
+                                intent.getCreatorPackage(), adapter);
+            }
+            int launchResult = intent.sendAndReturnResult(mContext, 0, fillInIntent, null,
+                    null, null, getActivityOptions(adapter));
+            mMainThreadHandler.post(() -> {
+                mActivityLaunchAnimator.setLaunchResult(launchResult, isActivityIntent);
+            });
+        } catch (RemoteException | PendingIntent.CanceledException e) {
+            // the stack trace isn't very helpful here.
+            // Just log the exception message.
+            mLogger.logSendingIntentFailed(e);
+            // TODO: Dismiss Keyguard.
+        }
+    }
 ```
 
-第一段执行应用能力，第二段向状态栏服务报告交互，第三段才是NMS按条件取消。三者不是一次跨进程事务。
+调用者随后构造点击可见性信息并向状态栏服务报告，摘自同文件`376-382`行；即使上面的发送被捕获为失败，这一步仍在后续控制流中：
+
+```java
+        final int count = getVisibleNotificationsCount();
+        final int rank = entry.getRanking().getRank();
+        NotificationVisibility.NotificationLocation location =
+                NotificationLogger.getNotificationLocation(entry);
+        final NotificationVisibility nv = NotificationVisibility.obtain(notificationKey,
+                rank, count, true, location);
+        mClickNotifier.onNotificationClick(notificationKey, nv);
+```
+
+system_server里NMS收到点击后，才按`AUTO_CANCEL`及排除标志请求取消；摘自`frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java:924-930`：
+
+```java
+                StatusBarNotification sbn = r.getSbn();
+                cancelNotification(callingUid, callingPid, sbn.getPackageName(), sbn.getTag(),
+                        sbn.getId(), Notification.FLAG_AUTO_CANCEL,
+                        FLAG_FOREGROUND_SERVICE | FLAG_BUBBLE, false, r.getUserId(),
+                        REASON_CLICK, nv.rank, nv.count, null);
+                nv.recycle();
+                reportUserInteraction(r);
+```
+
+第一处是非Bubble分支的发送**尝试**，第二处是SystemUI向状态栏服务报告交互，第三处才是NMS按条件取消。三者不是一次跨进程事务；Bubble点击可走展开路径，不应把每次点击都描述成执行应用Activity。
 
 ## 17. 点击可带未发送的RemoteInput草稿
 
@@ -184,18 +228,42 @@ data RemoteInput先用`grantInlineReplyUriPermission()`让目标能读附件URI�
 
 ## 36. 点击发送按钮的精确顺序
 
+`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/policy/RemoteInputView.java:191-220`的完整连续方法如下。先禁用编辑、隐藏发送按钮、显示progress并维护spinning/IME状态，再上报“已发送”、激活发布包的ShortcutManager节流状态和记录统计，最后才尝试发送PendingIntent；失败由catch记录，不会把此前的UI/统计自动回滚。
+
 ```java
-mEditText.setEnabled(false);
-mProgressBar.setVisibility(VISIBLE);
-mEntry.lastRemoteInputSent = SystemClock.elapsedRealtime();
-mController.addSpinning(mEntry.getKey(), mToken);
-mController.removeRemoteInput(mEntry, mToken);
-mController.remoteInputSent(mEntry);
-mEntry.setHasSentReply();
-mPendingIntent.send(mContext, 0, intent);
+    private void sendRemoteInput(Intent intent) {
+        mEditText.setEnabled(false);
+        mSendButton.setVisibility(INVISIBLE);
+        mProgressBar.setVisibility(VISIBLE);
+        mEntry.lastRemoteInputSent = SystemClock.elapsedRealtime();
+        mController.addSpinning(mEntry.getKey(), mToken);
+        mController.removeRemoteInput(mEntry, mToken);
+        mEditText.mShowImeOnInputConnection = false;
+        mController.remoteInputSent(mEntry);
+        mEntry.setHasSentReply();
+
+        // Tell ShortcutManager that this package has been "activated".  ShortcutManager
+        // will reset the throttling for this package.
+        // Strictly speaking, the intent receiver may be different from the notification publisher,
+        // but that's an edge case, and also because we can't always know which package will receive
+        // an intent, so we just reset for the publisher.
+        getContext().getSystemService(ShortcutManager.class).onApplicationActive(
+                mEntry.getSbn().getPackageName(),
+                mEntry.getSbn().getUser().getIdentifier());
+
+        MetricsLogger.action(mContext, MetricsProto.MetricsEvent.ACTION_REMOTE_INPUT_SEND,
+                mEntry.getSbn().getPackageName());
+        try {
+            mPendingIntent.send(mContext, 0, intent);
+        } catch (PendingIntent.CanceledException e) {
+            Log.i(TAG, "Unable to send remote input result", e);
+            MetricsLogger.action(mContext, MetricsProto.MetricsEvent.ACTION_REMOTE_INPUT_FAIL,
+                    mEntry.getSbn().getPackageName());
+        }
+    }
 ```
 
-RemoteInputView先禁用输入、显示progress，记录发送时间并把key加入spinning；随后从active input集合移除、通知controller“已发送”、标记hasSentReply，最后才发送应用PendingIntent。因此UI可先进入发送态，再遇到CanceledException。
+RemoteInputView先进入发送态，随后才发送应用PendingIntent；因此`CanceledException`可在UI、spinning和“已发送”统计之后发生。源码还会记录失败指标，但这里没有把先前状态逐项恢复成“未发送”。
 
 ## 37. direct reply统计也早于业务成功确认
 
@@ -340,6 +408,8 @@ map以enqueued `NotificationRecord`对象为key，Post完成后能取回正确ca
 
 ## 68. 中心取消的核心收口
 
+下方是把`NotificationManagerService.cancelNotificationLocked()`内相隔较远的条件压到一起的**时序示意**，不是可搜索的逐字Java源码。实际`deleteIntent.send()`在`try/catch`内，取消的组更新、声音/震动/灯光清理和Archive也夹在不同位置；请以`frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java`为准。
+
 ```java
 if (sendDelete && r.getNotification().deleteIntent != null) {
     clearPendingIntentAllowBgActivityStarts(deleteIntent.getTarget(), WHITELIST_TOKEN);
@@ -352,7 +422,7 @@ if (wasPosted && r.getNotification().getSmallIcon() != null) {
 mArchive.record(r.getSbn(), reason);
 ```
 
-这段展示三条独立条件：是否回调应用、是否真的发布且有smallIcon、是否允许未来repost。Archive记录又不依赖`wasPosted`条件。
+这段示意三条独立条件：是否回调应用、是否真的发布且有smallIcon、是否允许未来repost。Archive记录又不依赖`wasPosted`条件。示意中的`deleteIntent.send()`不能被理解为异常会冒出此方法：源码捕获`PendingIntent.CanceledException`并记录日志。
 
 ## 69. `wasPosted=false`不会伪造Listener removed
 
@@ -376,7 +446,21 @@ NMS持`mNotificationLock`构造light clone和每个Listener的RankingUpdate，�
 
 ## 74. URI授权在removed任务之后排队回收
 
-NMS先为所有Listener排入removed回调，再post `updateUriPermissions(null,r,null,USER_SYSTEM)`。同一Handler FIFO意味着Listener通知任务先运行，随后销毁notification permissionOwner并撤销所有内容URI读取能力；这给回调解包一个有序窗口，却不是无限期授权。
+NMS的`frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java:9598-9604`连续原文是：
+
+```java
+final NotificationRankingUpdate update = makeRankingUpdateLocked(info);
+mHandler.post(() -> notifyRemoved(info, sbnLight, update, stats, reason));
+}
+
+// Revoke access after all listeners have been updated
+mHandler.post(() -> updateUriPermissions(null, r, null, UserHandle.USER_SYSTEM));
+}
+```
+
+它保证的只是**同一个NMS Handler上的任务排队顺序**：先运行各个`notifyRemoved(...)`发送任务，再运行撤权任务。源码注释说“after all listeners have been updated”，但不能把这句注释外推成“Listener应用已经完成回调”。`frameworks/base/core/java/android/service/notification/INotificationListener.aidl:30,38-39`声明整个接口为`oneway`；远端`NotificationListenerService`收到`onNotificationRemoved()`后又把消息投到自己的`MyHandler`（`NotificationListenerService.java:1353-1361`），用户实现要等该Looper处理才运行。
+
+所以可能出现：NMS已发出removed IPC，紧接着撤销URI授权，而SystemUI的主线程尚未执行removed回调；也可能SystemUI先处理。FIFO只能排序**本进程发起动作**，不能充当跨进程“资源读取已完成”的确认屏障。通知移除后的内容URI访问应被视为即将失效，不应依赖一个固定的回调后宽限期。
 
 ## 75. 单个Listener解绑只撤自己的URI能力
 
@@ -520,10 +604,14 @@ sequenceDiagram
     else 允许取消
         H->>N: 清posted/enqueued/group索引
         H->>H: 可选deleteIntent + usage + Archive
-        H->>L: post onNotificationRemoved + Ranking
-        H->>U: 停声震灯并排队撤URI
-        L->>L: 本地Entry移除或lifetime延长
-        U->>U: 销毁permissionOwner
+        H->>U: 停声震灯
+        H->>H: 先排Listener发送任务，后排撤URI任务
+        H-->>L: oneway removed IPC + Ranking
+        par Listener/SystemUI异步处理
+            L->>L: 本地Entry移除或lifetime延长
+        and NMS后续撤权
+            H->>U: 销毁permissionOwner
+        end
     end
 ```
 
@@ -589,7 +677,7 @@ sed -n '630,780p' frameworks/base/packages/SystemUI/src/com/android/systemui/sta
 sed -n '175,285p' frameworks/base/services/core/java/com/android/server/notification/NotificationHistoryDatabase.java
 ```
 
-按“权威list删除、Listener任务、URI任务、SystemUI lifetime extender、History/Archive”排序；说明为什么removed callback到达、URI仍短暂可读和Row仍短暂存在可以同时成立。
+按“权威list删除、Listener发送任务、URI撤权任务、SystemUI lifetime extender、History/Archive”排序；分别画出“SystemUI先处理removed，URI还短暂可读”和“NMS先撤权，SystemUI后处理removed”两种允许的跨进程交错。Row本地延长又如何与两者独立？不要把NMS Handler FIFO当作SystemUI回调完成屏障。
 
 ## 116. 推荐的只读排障顺序
 

@@ -81,6 +81,26 @@ ClassTable遍历时会用栈上临时 `GcRoot` 解码 table slot；若把该临�
 
 `Runtime::VisitRoots` 先 `VisitNonConcurrentRoots`，其中先 thread、再 non-thread；最后 `VisitConcurrentRoots`。这个源码顺序方便理解默认 STW访问，但具体 concurrent collector可拆开调用，例如用 checkpoint标 thread roots，再单独访问 concurrent roots。
 
+`art/runtime/runtime.cc` 的连续原文把这层调度写得很短：
+
+```cpp
+void Runtime::VisitNonConcurrentRoots(RootVisitor* visitor, VisitRootFlags flags) {
+  VisitThreadRoots(visitor, flags);
+  VisitNonThreadRoots(visitor);
+}
+
+void Runtime::VisitThreadRoots(RootVisitor* visitor, VisitRootFlags flags) {
+  thread_list_->VisitRoots(visitor, flags);
+}
+
+void Runtime::VisitRoots(RootVisitor* visitor, VisitRootFlags flags) {
+  VisitNonConcurrentRoots(visitor, flags);
+  VisitConcurrentRoots(visitor, flags);
+}
+```
+
+这里的顺序只描述调用 `Runtime::VisitRoots` 的场景；不能据此推断所有 collector 都在一次全停顿中按相同顺序遍历。
+
 ## 16. `NonThreadRoots` 和 `ConcurrentRoots` 不是互斥同义分类
 
 NonThreadRoots当然不是线程栈，但不代表都可安全与 mutator并发访问；`VisitConcurrentRoots` 才是由各自锁/协议保护、可在并发 marking阶段访问的那组 provider。命名分别回答“是不是线程根”和“能否按并发根协议访问”，维度不同。
@@ -345,6 +365,28 @@ CC访问 raw root时读取 ref、Mark得到 to_ref，再用 CAS尝试更新；�
 ## 74. CC 更新 raw root的 CAS细节
 
 它把 `Object**`重解释为 `Atomic<Object*>*`，先确认槽仍等于 expected，再做 weak CompareAndSet。weak CAS可能伪失败，所以循环；一旦观察到槽已不是旧值就退出，避免覆盖 mutator或另一 visitor的新地址。
+
+下面是 `art/runtime/gc/collector/concurrent_copying.cc` 中 raw-root 版本的连续原文，注意 `Mark` 得到新地址与 CAS 写回是两个动作：
+
+```cpp
+    mirror::Object** root = roots[i];
+    mirror::Object* ref = *root;
+    mirror::Object* to_ref = Mark(self, ref);
+    if (to_ref == ref) {
+      continue;
+    }
+    Atomic<mirror::Object*>* addr = reinterpret_cast<Atomic<mirror::Object*>*>(root);
+    mirror::Object* expected_ref = ref;
+    mirror::Object* new_ref = to_ref;
+    do {
+      if (expected_ref != addr->load(std::memory_order_relaxed)) {
+        // It was updated by the mutator.
+        break;
+      }
+    } while (!addr->CompareAndSetWeakRelaxed(expected_ref, new_ref));
+```
+
+若槽已由别人改写，本 visitor 放弃写回，但 `Mark` 对旧值做过的保活/转发工作不会反过来覆盖新值。循环是为 weak CAS 的伪失败而设，不能理解成“无论槽变成什么，都强行写入 `to_ref`”。
 
 ## 75. compressed root也用原子比较更新
 
@@ -643,7 +685,7 @@ rg -q 'Test GC roots' "$TMP_DIR/roots.java"
 
 ## 117. 生成后复读修正记录
 
-复读已把“RootInfo决定root强度”修正为“主要供HPROF分类”；把“Precise=false就是保守GC”修正为“两支都用GC masks，只差vreg元数据”；把“NonThreadRoots都可并发”与ConcurrentRoots拆开；把“所有ClassTable全局强扫”修正为boot强root、应用loader特殊闭包；把“JNI weak也在VisitRoots”修正为独立sweep。
+复读已把“RootInfo决定root强度”修正为“主要供HPROF分类”；把“Precise=false就是保守GC”修正为“两支都用GC masks，只差vreg元数据”；把“NonThreadRoots都可并发”与ConcurrentRoots拆开；把“所有ClassTable全局强扫”修正为boot强root、应用loader特殊闭包；把“JNI weak也在VisitRoots”修正为独立sweep。再次核源补上Runtime三层根调度与CC raw-root CAS两段C++原文，明确默认访问顺序不等于所有collector时序、Mark旧值不等于有权覆盖已变化的root槽。
 
 ## 118. 必须保留的版本与工具边界
 

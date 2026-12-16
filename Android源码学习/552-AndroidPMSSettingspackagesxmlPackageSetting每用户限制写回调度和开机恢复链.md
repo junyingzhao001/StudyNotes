@@ -243,11 +243,11 @@ Android 11 不只记录 `installerPackageName`，还可记录 initiating、origi
 
 ## 32. 第一段关键源码：文件位置与默认锁
 
-下面摘录直接说明 `Settings` 复用 PMS 的 `mLock`，并构造三份核心全局文件：
+下面是构造器的连续原文摘录，说明 `Settings` 复用 PMS 的 `mLock`，构造三份核心全局文件，并保留两份用于旧格式迁移的文件路径：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/Settings.java
-Settings(File dataDir, PermissionSettings permission, Object lock) {
+Settings(File dataDir, PermissionSettings permission,
+        Object lock) {
     mLock = lock;
     mPermissions = permission;
     mRuntimePermissionsPersistence = new RuntimePermissionPersistence(mLock);
@@ -255,8 +255,8 @@ Settings(File dataDir, PermissionSettings permission, Object lock) {
     mSystemDir = new File(dataDir, "system");
     mSystemDir.mkdirs();
     FileUtils.setPermissions(mSystemDir.toString(),
-            FileUtils.S_IRWXU | FileUtils.S_IRWXG
-                    | FileUtils.S_IROTH | FileUtils.S_IXOTH,
+            FileUtils.S_IRWXU|FileUtils.S_IRWXG
+            |FileUtils.S_IROTH|FileUtils.S_IXOTH,
             -1, -1);
     mSettingsFilename = new File(mSystemDir, "packages.xml");
     mBackupSettingsFilename = new File(mSystemDir, "packages-backup.xml");
@@ -265,6 +265,10 @@ Settings(File dataDir, PermissionSettings permission, Object lock) {
 
     final File kernelDir = new File("/config/sdcardfs");
     mKernelMappingFilename = kernelDir.exists() ? kernelDir : null;
+
+    // Deprecated: Needed for migration
+    mStoppedPackagesFilename = new File(mSystemDir, "packages-stopped.xml");
+    mBackupStoppedPackagesFilename = new File(mSystemDir, "packages-stopped-backup.xml");
 }
 ```
 
@@ -346,15 +350,25 @@ sequenceDiagram
 
 ## 42. 第二段关键源码：一个全局 package 节点写什么
 
-下面保留能看清边界的核心片段；组件列表并未出现在这里：
+下面是`Settings.writePackageLPr()`中的三处非连续原文摘录，分别看路径、身份与下级节点；中间还有ABI、installSource、volume、category等条件属性。不要把三段接成一个可编译的方法。组件列表并未出现在这个节点中。
 
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/Settings.java
 void writePackageLPr(XmlSerializer serializer, final PackageSetting pkg)
-        throws IOException {
+        throws java.io.IOException {
     serializer.startTag(null, "package");
     serializer.attribute(null, ATTR_NAME, pkg.name);
+    if (pkg.realName != null) {
+        serializer.attribute(null, "realName", pkg.realName);
+    }
     serializer.attribute(null, "codePath", pkg.codePathString);
+    if (!pkg.resourcePathString.equals(pkg.codePathString)) {
+        serializer.attribute(null, "resourcePath", pkg.resourcePathString);
+    }
+```
+
+全局身份字段写入的是`appId`；源码字段名叫`userId`时也不要误解成当前Android用户：
+
+```java
     serializer.attribute(null, "publicFlags", Integer.toString(pkg.pkgFlags));
     serializer.attribute(null, "privateFlags", Integer.toString(pkg.pkgPrivateFlags));
     serializer.attribute(null, "ft", Long.toHexString(pkg.timeStamp));
@@ -366,17 +380,33 @@ void writePackageLPr(XmlSerializer serializer, final PackageSetting pkg)
     } else {
         serializer.attribute(null, "sharedUserId", Integer.toString(pkg.appId));
     }
+```
+
+最后这些下级节点并非“组件列表”：
+
+```java
+    writeUsesStaticLibLPw(serializer, pkg.usesStaticLibraries, pkg.usesStaticLibrariesVersions);
 
     pkg.signatures.writeXml(serializer, "sigs", mPastSignatures);
-    writePermissionsLPr(serializer,
-            pkg.getPermissionsState().getInstallPermissionStates());
+
+    if (installSource.initiatingPackageSignatures != null) {
+        installSource.initiatingPackageSignatures.writeXml(
+                serializer, "install-initiator-sigs", mPastSignatures);
+    }
+
+    writePermissionsLPr(serializer, pkg.getPermissionsState().getInstallPermissionStates());
+
+    writeSigningKeySetLPr(serializer, pkg.keySetData);
+    writeUpgradeKeySetsLPr(serializer, pkg.keySetData);
+    writeKeySetAliasesLPr(serializer, pkg.keySetData);
     writeDomainVerificationsLPr(serializer, pkg.verificationInfo);
     writeMimeGroupLPr(serializer, pkg.mimeGroups);
+
     serializer.endTag(null, "package");
 }
 ```
 
-源码中还会写 ABI、installSource、volume、category、keyset、static library 等；这里为理解主线做了中间删节。
+注意第三段依赖前面被省略的`InstallSource installSource = pkg.installSource`，它不是独立可运行的代码；`<perms>`在这里写的是安装期权限状态，不能据此推断runtime permission也存在同一个XML节点。
 
 ## 43. XML 会省略很多默认值
 
@@ -628,18 +658,21 @@ Handler 处理 `WRITE_SETTINGS` 时会同时移除 `WRITE_SETTINGS` 和 `WRITE_P
 
 ## 81. 第三段关键源码：两个消息怎样合并
 
+先看`PackageManagerService`的Handler中相邻的两个case；线程优先级切换也是原文的一部分，不能默默删掉再称为连续源码：
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java
 case WRITE_SETTINGS: {
+    Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
     synchronized (mLock) {
         removeMessages(WRITE_SETTINGS);
         removeMessages(WRITE_PACKAGE_RESTRICTIONS);
         mSettings.writeLPr();
         mDirtyUsers.clear();
     }
+    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
 } break;
-
 case WRITE_PACKAGE_RESTRICTIONS: {
+    Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
     synchronized (mLock) {
         removeMessages(WRITE_PACKAGE_RESTRICTIONS);
         for (int userId : mDirtyUsers) {
@@ -647,9 +680,17 @@ case WRITE_PACKAGE_RESTRICTIONS: {
         }
         mDirtyUsers.clear();
     }
+    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
 } break;
+```
 
+安排全局写回的函数在同文件另一个位置；它先使包信息缓存失效，再合并相同消息：
+
+```java
 void scheduleWriteSettingsLocked() {
+    // We normally invalidate when we write settings, but in cases where we delay and
+    // coalesce settings writes, this strategy would have us invalidate the cache too late.
+    // Invalidating on schedule addresses this problem.
     PackageManager.invalidatePackageInfoCache();
     if (!mHandler.hasMessages(WRITE_SETTINGS)) {
         mHandler.sendEmptyMessageDelayed(WRITE_SETTINGS, WRITE_SETTINGS_DELAY);
@@ -657,7 +698,7 @@ void scheduleWriteSettingsLocked() {
 }
 ```
 
-真实源码在消息前后还会切换线程优先级；这里删去与写回语义无关的行。
+两段不连续，不能当作一个case中的顺序操作。`WRITE_SETTINGS`会移除待处理的`WRITE_PACKAGE_RESTRICTIONS`并清空dirty用户；限制账是否已经持久化，还须跟进`mSettings.writeLPr()`本身，不能仅凭`removeMessages()`推断它们被丢弃。
 
 ## 82. runtime permission 已迁到 permission APEX 的 DE 目录
 

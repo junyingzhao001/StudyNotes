@@ -413,7 +413,7 @@ GC、去优化和异常恢复只需要在允许暂停、调用runtime、显式de
 
 ## 86. Dex PC转native PC要区分普通与catch
 
-`ToNativeQuickPc()`对catch请求调用`GetCatchStackMapForDexPc()`，普通请求调用`GetStackMapForDexPc()`；找到行后把native offset加到code entry。找不到时可返回`UINTPTR_MAX`或按参数终止。相同Dex PC可能有不同用途的map，调用者必须提前说清是否在找异常处理入口。
+`ToNativeQuickPc()`在`is_for_catch_handler=true`时调用`GetCatchStackMapForDexPc()`，否则调用`GetStackMapForDexPc()`；找到行后把native offset加到code entry，找不到时可返回`UINTPTR_MAX`或按参数终止。这里的区别**不是**“后一个查询只返回Default”：r48的`GetStackMapForDexPc()`从表头顺序扫描，条件是Dex PC相等且Kind不是`Debug`，所以它也可能返回`Catch`或`OSR`；专门的catch查询则从表尾倒序扫描，只接受`Catch`。因此调用方仍应传对`is_for_catch_handler`，同时不能仅凭这个布尔值就推断实际命中的StackMap Kind。核对点在`art/runtime/oat_quick_method_header.cc:76-78`与`art/runtime/stack_map.h:387-405`。
 
 ## 87. GC只需要解码两张mask账
 
@@ -683,7 +683,7 @@ echo 'OK: header反向定位、八列StackMap与32张map有界回扫已核对'
 
 ## 117. 复读后专门修正的易混点
 
-本章复读时重点修正了十处：cdex不是机器码；layout与格式转换不是一个开关；r48不重排ClassDef；StringData不武断概括为“热项全在前”；StandardDex verifier不支持cdex但仍有IR比较；共享data可跨DEX而CodeItem dedupe会清账；`.dex`是NOBITS窗口；section header不是运行时主要定位依据；`OatMethodOffsets`实际只有一个字段；StackMap不覆盖每条native指令。阅读时先用这十句自查。
+本章复读时重点修正了十一处：cdex不是机器码；layout与格式转换不是一个开关；r48不重排ClassDef；StringData不武断概括为“热项全在前”；StandardDex verifier不支持cdex但仍有IR比较；共享data可跨DEX而CodeItem dedupe会清账；`.dex`是NOBITS窗口；section header不是运行时主要定位依据；`OatMethodOffsets`实际只有一个字段；StackMap不覆盖每条native指令；普通Dex PC查询只排除Debug，并不保证返回Default。阅读时先用这十一句自查。
 
 ## 118. 自测题
 

@@ -51,6 +51,16 @@ ModelVerifier最终把判断post到主线程；它不直接在MODEL_EXECUTOR调�
 
 container、cellX、cellY在调用API时立即写入ItemInfo；非Hotseat再写传入screenId。这个动作发生在数据库Runnable排队之前。
 
+源码锚点（`packages/apps/Launcher3/src/com/android/launcher3/model/ModelWriter.java`，`updateItemInfoProps`）：
+
+```java
+item.container = container;
+item.cellX = cellX;
+item.cellY = cellY;
+```
+
+这三行只证明对象字段先被修改，不能证明数据库写入已经成功；后者要继续追MODEL_EXECUTOR上的Runnable。
+
 ## 10. Hotseat screenId使用canonical位置
 
 横向Hotseat用cellX；vertical bar用`numHotseatIcons-cellY-1`。数据库不直接保存当前视觉方向的二维坐标含义。

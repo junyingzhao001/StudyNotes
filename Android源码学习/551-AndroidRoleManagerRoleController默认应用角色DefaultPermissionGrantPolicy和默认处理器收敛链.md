@@ -157,29 +157,50 @@ r48的字节流没有长度分隔所有字符串，也没有写disabled组件数
 
 ## 34. 第一段关键源码：默认角色重算入口
 
+下面摘自`frameworks/base/services/core/java/com/android/server/role/RoleManagerService.java:248-285`的`maybeGrantDefaultRolesInternal()`。保留全部迁移角色和异步完成分支，避免误以为只迁移浏览器、电话、短信与桌面。
+
 ```java
-String oldPackagesHash = userState.getPackagesHash();
-String newPackagesHash = computeComponentStateHash(userId);
-if (Objects.equals(oldPackagesHash, newPackagesHash)) {
-    return AndroidFuture.completedFuture(null);
-}
-
-maybeMigrateRole(RoleManager.ROLE_BROWSER, userId);
-maybeMigrateRole(RoleManager.ROLE_DIALER, userId);
-maybeMigrateRole(RoleManager.ROLE_SMS, userId);
-maybeMigrateRole(RoleManager.ROLE_HOME, userId);
-
-getOrCreateController(userId).grantDefaultRoles(FgThread.getExecutor(), successful -> {
-    if (successful) {
-        userState.setPackagesHash(newPackagesHash);
-        future.complete(null);
-    } else {
-        future.completeExceptionally(new RuntimeException());
+@AnyThread
+@NonNull
+private AndroidFuture<Void> maybeGrantDefaultRolesInternal(@UserIdInt int userId) {
+    RoleUserState userState = getOrCreateUserState(userId);
+    String oldPackagesHash = userState.getPackagesHash();
+    String newPackagesHash = computeComponentStateHash(userId);
+    if (Objects.equals(oldPackagesHash, newPackagesHash)) {
+        if (DEBUG) {
+            Slog.i(LOG_TAG, "Already granted default roles for packages hash "
+                    + newPackagesHash);
+        }
+        return AndroidFuture.completedFuture(null);
     }
-});
+
+    //TODO gradually add more role migrations statements here for remaining roles
+    // Make sure to implement LegacyRoleResolutionPolicy#getRoleHolders
+    // for a given role before adding a migration statement for it here
+    maybeMigrateRole(RoleManager.ROLE_ASSISTANT, userId);
+    maybeMigrateRole(RoleManager.ROLE_BROWSER, userId);
+    maybeMigrateRole(RoleManager.ROLE_DIALER, userId);
+    maybeMigrateRole(RoleManager.ROLE_SMS, userId);
+    maybeMigrateRole(RoleManager.ROLE_EMERGENCY, userId);
+    maybeMigrateRole(RoleManager.ROLE_HOME, userId);
+
+    // Some package state has changed, so grant default roles again.
+    Slog.i(LOG_TAG, "Granting default roles...");
+    AndroidFuture<Void> future = new AndroidFuture<>();
+    getOrCreateController(userId).grantDefaultRoles(FgThread.getExecutor(),
+            successful -> {
+                if (successful) {
+                    userState.setPackagesHash(newPackagesHash);
+                    future.complete(null);
+                } else {
+                    future.completeExceptionally(new RuntimeException());
+                }
+            });
+    return future;
+}
 ```
 
-它说明迁移、资格重查与能力补齐都在hash变化后发生；hash只在远端总体返回成功时推进。
+它说明迁移、资格重查与能力补齐都在hash变化后发生；hash只在远端总体返回成功时推进。这里的`future`代表异步控制器完成，不是调用`grantDefaultRoles()`后马上完成。
 
 ## 35. Controller先公布available角色集合
 
@@ -224,6 +245,8 @@ exclusive切换时控制器先对每个旧holder执行`role.revoke()`并从RoleM
 
 ## 42. 第二段关键源码：exclusive角色切换顺序
 
+摘自`packages/apps/PermissionController/src/com/android/permissioncontroller/role/service/RoleControllerServiceImpl.java:206-238`，即`onAddRoleHolder()`通过flags、角色可用性和包资格检查之后的连续方法尾部；这里统一去掉了方法外层缩进。最后的`}`关闭外层方法，不是切换holder的额外步骤。
+
 ```java
 boolean added = false;
 if (role.isExclusive()) {
@@ -231,21 +254,36 @@ if (role.isExclusive()) {
     int currentPackageNamesSize = currentPackageNames.size();
     for (int i = 0; i < currentPackageNamesSize; i++) {
         String currentPackageName = currentPackageNames.get(i);
+
         if (Objects.equals(currentPackageName, packageName)) {
+            Log.i(LOG_TAG, "Package is already a role holder, package: " + packageName
+                    + ", role: " + roleName);
             added = true;
             continue;
         }
+
         boolean removed = removeRoleHolderInternal(role, currentPackageName, false);
-        if (!removed) return false;
+        if (!removed) {
+            // TODO: Clean up?
+            return false;
+        }
     }
 }
 
 boolean dontKillApp = hasFlag(flags, RoleManager.MANAGE_HOLDERS_FLAG_DONT_KILL_APP);
 added = addRoleHolderInternal(role, packageName, dontKillApp, true, added);
-if (!added) return false;
+if (!added) {
+    return false;
+}
+
+role.onHolderAddedAsUser(packageName, Process.myUserHandle(), this);
+role.onHolderChangedAsUser(Process.myUserHandle(), this);
+
+return true;
+}
 ```
 
-顺序有意让新holder建立前先清旧holder，但没有跨服务回滚日志；排障必须分别观察每层。
+顺序有意让新holder建立前先清旧holder，但没有跨服务回滚日志；源码甚至在旧holder移除失败处留下`TODO: Clean up?`。新holder建立后还调用两个角色行为钩子，因此不能把`addRoleHolderInternal()`返回true直接等同于这个入口的全部动作完成。排障必须分别观察每层。
 
 ## 43. Role.grant会同时处理四类能力
 
@@ -438,25 +476,35 @@ DefaultPermissionGrantPolicy可接收SMS、Dialer、SIM call manager等PackagesP
 
 ## 87. 第三段关键源码：Dialer与SMS默认权限来源
 
+两段分别摘自`frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java:586-595`和`frameworks/base/services/core/java/com/android/server/pm/permission/DefaultPermissionGrantPolicy.java:613-622`的同一方法，源码中间还处理SIM call manager和Use Open Wifi；不要把它们读成紧邻的两个`if`。
+
 ```java
+// Dialer
 if (dialerAppPackageNames == null) {
-    String dialerPackage = getDefaultSystemHandlerActivityPackage(
-            pm, Intent.ACTION_DIAL, userId);
+    String dialerPackage =
+            getDefaultSystemHandlerActivityPackage(pm, Intent.ACTION_DIAL, userId);
     grantDefaultPermissionsToDefaultSystemDialerApp(pm, dialerPackage, userId);
 } else {
-    for (String packageName : dialerAppPackageNames) {
-        grantDefaultPermissionsToDefaultSystemDialerApp(pm, packageName, userId);
+    for (String dialerAppPackageName : dialerAppPackageNames) {
+        grantDefaultPermissionsToDefaultSystemDialerApp(pm, dialerAppPackageName, userId);
     }
-}
-
-if (smsAppPackageNames == null) {
-    String smsPackage = getDefaultSystemHandlerActivityPackageForCategory(
-            pm, Intent.CATEGORY_APP_MESSAGING, userId);
-    grantDefaultPermissionsToDefaultSystemSmsApp(pm, smsPackage, userId);
 }
 ```
 
-这里的函数名含`System`很关键：首启默认策略与用户选择任意第三方角色holder不是同一授权路径。
+```java
+// SMS
+if (smsAppPackageNames == null) {
+    String smsPackage = getDefaultSystemHandlerActivityPackageForCategory(pm,
+            Intent.CATEGORY_APP_MESSAGING, userId);
+    grantDefaultPermissionsToDefaultSystemSmsApp(pm, smsPackage, userId);
+} else {
+    for (String smsPackage : smsAppPackageNames) {
+        grantDefaultPermissionsToDefaultSystemSmsApp(pm, smsPackage, userId);
+    }
+}
+```
+
+这里的函数名含`System`很关键：首启默认策略与用户选择任意第三方角色holder不是同一授权路径。SMS在provider给出包名数组时也会逐个授默认权限；原来的简写只展示了fallback，容易误读为provider结果被忽略。
 
 ## 88. 系统默认Dialer/SMS与用户选择的第三方分流
 

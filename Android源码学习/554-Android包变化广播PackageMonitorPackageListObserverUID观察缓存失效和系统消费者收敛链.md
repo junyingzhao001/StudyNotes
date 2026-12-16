@@ -155,28 +155,37 @@ user-only 卸载即使物理删除目标用户 data，r48 的 `clearPackageState
 
 ## 16. 第一段关键源码：广播发送只是异步入口
 
+以下是 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java:12706-12730` 中 `sendPackageBroadcast()` 的连续原文。注意此方法结束于 `mHandler.post()`，并没有同步等待 AMS 或任何接收者。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java
-public void sendPackageBroadcast(String action, String pkg, Bundle extras,
-        int flags, String targetPkg, IIntentReceiver finishedReceiver,
-        int[] userIds, int[] instantUserIds,
-        SparseArray<int[]> broadcastWhitelist) {
+@Override
+public void sendPackageBroadcast(final String action, final String pkg, final Bundle extras,
+        final int flags, final String targetPkg, final IIntentReceiver finishedReceiver,
+        final int[] userIds, int[] instantUserIds,
+        @Nullable SparseArray<int[]> broadcastWhitelist) {
     mHandler.post(() -> {
-        IActivityManager am = ActivityManager.getService();
-        if (am == null) return;
-        int[] resolvedUserIds = userIds == null
-                ? am.getRunningUserIds() : userIds;
-        doSendBroadcast(am, action, pkg, extras, flags, targetPkg,
-                finishedReceiver, resolvedUserIds, false, broadcastWhitelist);
-        if (instantUserIds != null && instantUserIds != EMPTY_INT_ARRAY) {
-            doSendBroadcast(am, action, pkg, extras, flags, targetPkg,
-                    finishedReceiver, instantUserIds, true, null);
+        try {
+            final IActivityManager am = ActivityManager.getService();
+            if (am == null) return;
+            final int[] resolvedUserIds;
+            if (userIds == null) {
+                resolvedUserIds = am.getRunningUserIds();
+            } else {
+                resolvedUserIds = userIds;
+            }
+            doSendBroadcast(am, action, pkg, extras, flags, targetPkg, finishedReceiver,
+                    resolvedUserIds, false, broadcastWhitelist);
+            if (instantUserIds != null && instantUserIds != EMPTY_INT_ARRAY) {
+                doSendBroadcast(am, action, pkg, extras, flags, targetPkg, finishedReceiver,
+                        instantUserIds, true, null);
+            }
+        } catch (RemoteException ex) {
         }
     });
 }
 ```
 
-调用者返回时，普通广播通常尚未进入 AMS。
+调用者返回时，普通广播通常尚未进入 AMS。注意`RemoteException`在被post的Runnable内捕获且不向原调用者传播；若AMS服务为空，也会直接返回。因此“调用入口已返回”不能当作“广播已送达”的证明。
 
 ## 17. 同一个 Handler 保住的是 post 次序
 
@@ -489,33 +498,64 @@ PMS 发送时强制 `FLAG_RECEIVER_REGISTERED_ONLY`；系统不希望一次策�
 
 ## 62. 第二段关键源码：更新的两半怎样翻译成回调
 
+以下连续摘自 `frameworks/base/core/java/com/android/internal/content/PackageMonitor.java:333-384`。摘录在 `ACTION_PACKAGE_REMOVED` 分支内截止，紧接着源码还有 `ACTION_PACKAGE_CHANGED` 等分支，所以代码框没有闭合整个 `onReceive()` 的 if/else 链。原文末尾曾额外补了一个源码不存在的 `}`，现去掉。
+
 ```java
-// frameworks/base/core/java/com/android/internal/content/PackageMonitor.java
 if (Intent.ACTION_PACKAGE_ADDED.equals(action)) {
+    String pkg = getPackageName(intent);
+    int uid = intent.getIntExtra(Intent.EXTRA_UID, 0);
+    // We consider something to have changed regardless of whether
+    // this is just an update, because the update is now finished
+    // and the contents of the package may have changed.
     mSomePackagesChanged = true;
-    if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
-        mChangeType = PACKAGE_UPDATING;
-        onPackageUpdateFinished(pkg, uid);
-        onPackageModified(pkg);
-    } else {
-        mChangeType = PACKAGE_PERMANENT_CHANGE;
-        onPackageAdded(pkg, uid);
+    if (pkg != null) {
+        mAppearingPackages = mTempArray;
+        mTempArray[0] = pkg;
+        if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
+            mModifiedPackages = mTempArray;
+            mChangeType = PACKAGE_UPDATING;
+            onPackageUpdateFinished(pkg, uid);
+            onPackageModified(pkg);
+        } else {
+            mChangeType = PACKAGE_PERMANENT_CHANGE;
+            onPackageAdded(pkg, uid);
+        }
+        onPackageAppeared(pkg, mChangeType);
+        if (mChangeType == PACKAGE_UPDATING) {
+            synchronized (mUpdatingPackages) {
+                mUpdatingPackages.remove(pkg);
+            }
+        }
     }
-    onPackageAppeared(pkg, mChangeType);
 } else if (Intent.ACTION_PACKAGE_REMOVED.equals(action)) {
-    if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
-        mChangeType = PACKAGE_UPDATING;
-        onPackageUpdateStarted(pkg, uid);
-    } else {
-        mChangeType = PACKAGE_PERMANENT_CHANGE;
-        mSomePackagesChanged = true;
-        onPackageRemoved(pkg, uid);
+    String pkg = getPackageName(intent);
+    int uid = intent.getIntExtra(Intent.EXTRA_UID, 0);
+    if (pkg != null) {
+        mDisappearingPackages = mTempArray;
+        mTempArray[0] = pkg;
+        if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
+            mChangeType = PACKAGE_UPDATING;
+            synchronized (mUpdatingPackages) {
+                //not used for now
+                //mUpdatingPackages.add(pkg);
+            }
+            onPackageUpdateStarted(pkg, uid);
+        } else {
+            mChangeType = PACKAGE_PERMANENT_CHANGE;
+            // We only consider something to have changed if this is
+            // not a replace; for a replace, we just need to consider
+            // it when it is re-added.
+            mSomePackagesChanged = true;
+            onPackageRemoved(pkg, uid);
+            if (intent.getBooleanExtra(Intent.EXTRA_REMOVED_FOR_ALL_USERS, false)) {
+                onPackageRemovedAllUsers(pkg, uid);
+            }
+        }
+        onPackageDisappeared(pkg, mChangeType);
     }
-    onPackageDisappeared(pkg, mChangeType);
-}
 ```
 
-`onSomePackagesChanged()` 在整个 action 分支完成后统一调用。
+整个 action 分支完成后，仅当`mSomePackagesChanged`为真才调用`onSomePackagesChanged()`。这里两个路径都先确认`pkg != null`才触发包名相关回调；更新的REMOVED半程不会把`mSomePackagesChanged`置真，等ADDED半程才置真。非替换删除且`EXTRA_REMOVED_FOR_ALL_USERS=true`还会额外触发`onPackageRemovedAllUsers()`，原简写漏掉了这条语义。
 
 ## 63. r48 没有在每条 Intent 前清 mModifiedPackages
 
@@ -601,25 +641,39 @@ Launcher listener 死亡会自动移除并在计数归零时停监控；单个 c
 
 ## 76. 第三段关键源码：先快照、锁外同步回调
 
+下面是 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java` 中不相邻的两处连续原文。`getPackageList()`位于内部服务实现的 `24211-24225` 行，先在锁内创建包名快照并登记可选observer：
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java
+@Override
 public PackageList getPackageList(PackageListObserver observer) {
     synchronized (mLock) {
-        ArrayList<String> list = new ArrayList<>(mPackages.size());
-        for (int i = 0; i < mPackages.size(); i++) {
+        final int N = mPackages.size();
+        final ArrayList<String> list = new ArrayList<>(N);
+        for (int i = 0; i < N; i++) {
             list.add(mPackages.keyAt(i));
         }
-        PackageList packageList = new PackageList(list, observer);
-        if (observer != null) mPackageListObservers.add(packageList);
+        final PackageList packageList = new PackageList(list, observer);
+        if (observer != null) {
+            mPackageListObservers.add(packageList);
+        }
         return packageList;
     }
 }
+```
 
+`notifyPackageChanged()` 位于同文件 `12748-12762` 行，通知变化时先在锁内复制observer数组，但实际回调发生在锁外；若列表为空，它直接返回：
+
+```java
+@Override
 public void notifyPackageChanged(String packageName, int uid) {
     final PackageListObserver[] observers;
     synchronized (mLock) {
-        observers = mPackageListObservers.toArray(
-                new PackageListObserver[mPackageListObservers.size()]);
+        if (mPackageListObservers.size() == 0) {
+            return;
+        }
+        final PackageListObserver[] observerArray =
+                new PackageListObserver[mPackageListObservers.size()];
+        observers = mPackageListObservers.toArray(observerArray);
     }
     for (int i = observers.length - 1; i >= 0; --i) {
         observers[i].onPackageChanged(packageName, uid);
@@ -627,7 +681,7 @@ public void notifyPackageChanged(String packageName, int uid) {
 }
 ```
 
-复制数组避免持 PMS 主锁执行消费者代码，但回调本身仍是当前线程同步调用。
+复制数组避免持 PMS 主锁执行消费者代码，但回调本身仍是当前线程同步调用。`PackageList`里的包名只是登记当刻的快照，不能因后来收到通知就假定旧列表自动增删。
 
 ## 77. 移除 observer 后仍可能再收到一次
 

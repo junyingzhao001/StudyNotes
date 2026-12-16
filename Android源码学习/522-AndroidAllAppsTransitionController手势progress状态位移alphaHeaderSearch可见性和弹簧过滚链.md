@@ -328,14 +328,17 @@ BaseSwipeDetector计算完成动画时长，受最大/最小时长和blocked-fli
 
 ## 70. Alpha投影先解可见元素位掩码
 
+以下连续摘自 `AllAppsTransitionController.setAlphas()`。前三个布尔量分别用于 Header Extra、主内容和整个 AppsView 的可见性；紧接着的插值器说明位掩码只决定目标显隐，不直接决定动画曲线。
+
 ```java
 int visibleElements = state.getVisibleElements(mLauncher);
-boolean hasHeaderExtra =
-        (visibleElements & ALL_APPS_HEADER_EXTRA) != 0;
-boolean hasAllAppsContent =
-        (visibleElements & ALL_APPS_CONTENT) != 0;
-boolean hasAnyVisibleItem =
-        (visibleElements & APPS_VIEW_ITEM_MASK) != 0;
+boolean hasHeaderExtra = (visibleElements & ALL_APPS_HEADER_EXTRA) != 0;
+boolean hasAllAppsContent = (visibleElements & ALL_APPS_CONTENT) != 0;
+
+boolean hasAnyVisibleItem = (visibleElements & APPS_VIEW_ITEM_MASK) != 0;
+
+Interpolator allAppsFade = config.getInterpolator(ANIM_ALL_APPS_FADE, LINEAR);
+Interpolator headerFade = config.getInterpolator(ANIM_ALL_APPS_HEADER_FADE, allAppsFade);
 ```
 
 三项含义不同：额外Header Row、主要All Apps内容，以及AppsView范围内是否有任一应显示元素。后续每个子区域使用不同布尔和Interpolator。

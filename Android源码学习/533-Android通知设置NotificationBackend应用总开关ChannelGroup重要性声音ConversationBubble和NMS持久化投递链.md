@@ -143,21 +143,24 @@ Settings查询目标包响应`Notification.INTENT_CATEGORY_NOTIFICATION_PREFEREN
 
 ## 31. 应用总开关的服务调用
 
+`packages/apps/Settings/src/com/android/settings/notification/NotificationBackend.java:163-177`的连续方法如下。注意真实变量是`defaultChannel`，异常时会记录warning再返回false；这并不能回滚此前可能已完成的默认Channel写入：
+
 ```java
-public boolean setNotificationsEnabledForPackage(String pkg, int uid, boolean enabled) {
-    try {
-        if (onlyHasDefaultChannel(pkg, uid)) {
-            NotificationChannel c = getChannel(
-                    pkg, uid, NotificationChannel.DEFAULT_CHANNEL_ID, null);
-            c.setImportance(enabled ? IMPORTANCE_UNSPECIFIED : IMPORTANCE_NONE);
-            updateChannel(pkg, uid, c);
+    public boolean setNotificationsEnabledForPackage(String pkg, int uid, boolean enabled) {
+        try {
+            if (onlyHasDefaultChannel(pkg, uid)) {
+                NotificationChannel defaultChannel =
+                        getChannel(pkg, uid, NotificationChannel.DEFAULT_CHANNEL_ID, null);
+                defaultChannel.setImportance(enabled ? IMPORTANCE_UNSPECIFIED : IMPORTANCE_NONE);
+                updateChannel(pkg, uid, defaultChannel);
+            }
+            sINM.setNotificationsEnabledForPackage(pkg, uid, enabled);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Error calling NoMan", e);
+            return false;
         }
-        sINM.setNotificationsEnabledForPackage(pkg, uid, enabled);
-        return true;
-    } catch (Exception e) {
-        return false;
     }
-}
 ```
 
 Legacy应用先同步默认Channel，再调用包级接口；两个Binder动作不是一个事务。更隐蔽的是：第一步更新默认Channel时，PreferencesHelper会把importance复制到包级，于是第二步进入NMS后常因“包级状态已经等于目标值”而幂等return，AppOps和包级状态广播便不会在这次调用中执行。Controller既不检查返回boolean，也不会揭示这种分步语义。
@@ -378,27 +381,36 @@ App page显示三态`BubblePreference`；Channel/Conversation page显示Restrict
 
 Channel字段只表达该Channel层是否允许。BubbleExtractor还要求全局气泡开启、包级偏好非NONE、非low-RAM、通知是Conversation、有有效Shortcut、不是前台服务通知，并且BubbleMetadata能解析到合法Shortcut或可调整大小Activity。
 
-## 86. BubbleExtractor的完整判定
+## 86. BubbleExtractor的allowBubble分支
+
+下面是`frameworks/base/services/core/java/com/android/server/notification/BubbleExtractor.java:78-99`的连续原文。`recordChannel == null`时，若前面的总门都通过，源码会直接允许Bubble；而不能present时还会清除已不可用的BubbleMetadata。后面还要根据`record.canBubble()`写`FLAG_BUBBLE`，因此这段不是整个Extractor的全部逻辑：
 
 ```java
-boolean canPresentAsBubble = canPresentAsBubble(record)
-        && !mActivityManager.isLowRamDevice()
-        && record.isConversation()
-        && record.getShortcutInfo() != null
-        && (record.getNotification().flags & FLAG_FOREGROUND_SERVICE) == 0;
+        boolean canPresentAsBubble = canPresentAsBubble(record)
+                && !mActivityManager.isLowRamDevice()
+                && record.isConversation()
+                && record.getShortcutInfo() != null
+                && (record.getNotification().flags & FLAG_FOREGROUND_SERVICE) == 0;
 
-if (!mConfig.bubblesEnabled()
-        || bubblePreference == BUBBLE_PREFERENCE_NONE
-        || !canPresentAsBubble) {
-    record.setAllowBubble(false);
-} else if (bubblePreference == BUBBLE_PREFERENCE_ALL) {
-    record.setAllowBubble(recordChannel.getAllowBubbles() != ALLOW_BUBBLE_OFF);
-} else if (bubblePreference == BUBBLE_PREFERENCE_SELECTED) {
-    record.setAllowBubble(recordChannel.canBubble());
-}
+        if (!mConfig.bubblesEnabled()
+                || bubblePreference == BUBBLE_PREFERENCE_NONE
+                || !canPresentAsBubble) {
+            record.setAllowBubble(false);
+            if (!canPresentAsBubble) {
+                // clear out bubble metadata since it can't be used
+                record.getNotification().setBubbleMetadata(null);
+            }
+        } else if (recordChannel == null) {
+            // the app is allowed but there's no channel to check
+            record.setAllowBubble(true);
+        } else if (bubblePreference == BUBBLE_PREFERENCE_ALL) {
+            record.setAllowBubble(recordChannel.getAllowBubbles() != ALLOW_BUBBLE_OFF);
+        } else if (bubblePreference == BUBBLE_PREFERENCE_SELECTED) {
+            record.setAllowBubble(recordChannel.canBubble());
+        }
 ```
 
-这段代码说明“设置里允许气泡”只是必要条件，不是通知必然变成悬浮气泡。
+这段代码说明“设置里允许气泡”只是必要条件，不是通知必然变成悬浮气泡。`recordChannel == null`并不等于跳过所有前置门；它只跳过Channel细分偏好检查。
 
 ## 87. 无效BubbleMetadata会被主动清除
 
@@ -479,21 +491,42 @@ Settings从Binder取到Parcelable副本，本地修改后整对象传回；Prefe
 
 ## 101. 三层硬阻断在`isBlocked()`汇合
 
+以下逐字摘自`frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java`；变量名和常量限定名也保留原样：
+
 ```java
-private boolean isBlocked(NotificationRecord r) {
-    final String pkg = r.getSbn().getPackageName();
-    final int uid = r.getSbn().getUid();
-    return mPreferencesHelper.isGroupBlocked(pkg, uid, r.getChannel().getGroup())
-            || mPreferencesHelper.getImportance(pkg, uid) == IMPORTANCE_NONE
-            || r.getImportance() == IMPORTANCE_NONE;
-}
+    private boolean isBlocked(NotificationRecord r) {
+        final String pkg = r.getSbn().getPackageName();
+        final int callingUid = r.getSbn().getUid();
+        return mPreferencesHelper.isGroupBlocked(pkg, callingUid, r.getChannel().getGroup())
+                || mPreferencesHelper.getImportance(pkg, callingUid)
+                == NotificationManager.IMPORTANCE_NONE
+                || r.getImportance() == NotificationManager.IMPORTANCE_NONE;
+    }
 ```
 
 Group、App、Channel/Record任一层为阻断，通知都不进入正常发布。开一个下层开关无法穿透上层关闭。
 
 ## 102. 拦截发生不止一次
 
-`checkDisqualifyingFeatures()`在入队时检查blocked；`PostNotificationRunnable`真正发布前又调用`isBlocked()`。两次之间用户可能刚关闭应用或Channel，因此第二次防止旧请求穿过。设置变化与通知异步流水线并发时，这个复查很关键。
+`checkDisqualifyingFeatures()`在入队时检查blocked；`PostNotificationRunnable`发布前（`NotificationManagerService.java:6547-6550`）又调用第101节的`isBlocked(r)`。但“再查一次”**不等于三层都重新读取最新Channel**：
+
+| 第101节条件 | 第二次检查读到什么 |
+|---|---|
+| 包级importance | 再向`PreferencesHelper`查询包的当前值；应用总闸若在两次检查间关闭，这层可挡住旧请求 |
+| Group blocked | 再查当前Group配置，但使用`r.getChannel().getGroup()`携带的组ID；若Channel改组，Record未必带最新组ID |
+| Record importance | 直接取`r.getImportance()`；它可能仍由入队时的Channel算出，不在这条`isBlocked()`里重新查询当前Channel |
+
+原因可以沿对象身份核对：`NotificationRecord.java:215`保存传入的Channel引用，Settings侧更新会在`PreferencesHelper.java:994`把Map中的Channel对象替换为`updatedChannel`。`PostNotificationRunnable`的`isBlocked()`调用发生在`mRankingHelper.extractSignals(r)`（`NotificationManagerService.java:6596`）之前；默认Extractor配置包含`NotificationChannelExtractor`（`frameworks/base/core/res/res/values/config.xml:2588-2592`），其重新读取Channel的`NotificationChannelExtractor.java:47-51`连续原文是：
+
+```java
+NotificationChannel updatedChannel = mConfig.getConversationNotificationChannel(
+        record.getSbn().getPackageName(),
+        record.getSbn().getUid(), record.getChannel().getId(),
+        record.getSbn().getShortcutId(), true, false);
+record.updateNotificationChannel(updatedChannel);
+```
+
+因此，第二次检查能兜住**当前包级状态**和Record所指组的当前阻断状态，却不能单凭它保证“刚关闭的Channel绝不短暂穿过”。Channel关闭还会走第104节的取消队列，它是另一道处理路径；理解两者的竞态时要看Handler任务先后，而不是只数`isBlocked()`调用了几次。
 
 ## 103. 被阻断与被隐藏是不同结局
 
@@ -501,7 +534,17 @@ Package suspended或distracting restriction可让Record标记hidden，通知可�
 
 ## 104. 关闭Channel会主动取消旧通知
 
-NMS更新Channel为NONE时在写配置前调用`cancelAllNotificationsInt()`；因此不仅未来通知过不来，当前该Channel通知也被移除。包级接口在真实变化时也显式cancel全部；但本章读到的Group更新入口没有同样的显式按组cancel，主要更新Group事实、DND派生状态、Listener与持久化，未来入队会由`isGroupBlocked()`拒绝。三层关闭的即时效果不能想当然地写成完全相同。
+NMS更新Channel为NONE时，在写配置前**调用**`cancelAllNotificationsInt()`；但`NotificationManagerService.java:8080-8084`的方法起始五行连续选摘说明它先`mHandler.post(...)`，不是当场遍历并删除。下面代码块到`@Override`为止，Runnable方法体仍在源码后面：
+
+```java
+void cancelAllNotificationsInt(int callingUid, int callingPid, String pkg, String channelId,
+        int mustHaveFlags, int mustNotHaveFlags, boolean doit, int userId, int reason,
+        ManagedServiceInfo listener) {
+    mHandler.post(new Runnable() {
+        @Override
+```
+
+该Runnable后来会分别扫已发布的`mNotificationList`和待发布的`mEnqueuedNotifications`（`8087-8114`），所以执行到它时可移除当前Channel的两类记录；但“已调用取消”不等于“Binder返回前全部取消完”，也不能跳过第102节的竞态分析。包级接口在真实变化时也显式cancel全部；Group更新入口没有同样的显式按组cancel，主要更新Group事实、DND派生状态、Listener与持久化，未来入队会由`isGroupBlocked()`拒绝。三层关闭的即时效果不能想当然地写成完全相同。
 
 ## 105. 前台服务Channel有特殊最低重要性处理
 

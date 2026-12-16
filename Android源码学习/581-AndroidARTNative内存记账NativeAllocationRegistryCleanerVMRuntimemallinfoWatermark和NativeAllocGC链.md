@@ -531,9 +531,27 @@ mallinfo、Java byte count、old snapshot 和 registered counter并非一张全�
 
 大量长期 native 内存可能并不由不可达 Java wrapper释放；若每次都全额计入，GC 会持续空转。r48 选择旧存量除 65536，只重点响应本轮增量。这也意味着“稳定但很大的 native heap”主要依赖系统内存压力/allocator OOM，而非此算法硬限制。
 
-## 100. NativeAlloc GC 不清 soft reference
+## 100. NativeAlloc GC 传入 `false`，不等于一定保留 SoftReference
 
-普通应用的非并发分支调用 `CollectGarbageInternal(..., false)`，最后一个参数不要求清 SoftReference；该函数内部对 Zygote 另有 `clear_soft_references || runtime->IsZygote()` 的覆盖。发生真正 Java allocation OOME 时还可能有更强阶梯，不能把一般 native pressure GC 等同于“为活命清尽一切缓存”。
+普通应用的非并发 NativeAlloc 分支调用 `CollectGarbageInternal(..., false)`：这里的 `false` 表示 **Heap 调用方没有主动要求**清空 SoftReference。`CollectGarbageInternal` 传给 collector 时还会与 `runtime->IsZygote()` 合并。更重要的是，collector 自己可以改最终决定，不能只读这一处实参就下结论。
+
+例如 `art/runtime/gc/collector/mark_sweep.cc` 的连续原文会在非 sticky 收集中把标志改为 true：
+
+```cpp
+  if (!GetCurrentIteration()->GetClearSoftReferences()) {
+    // Always clear soft references if a non-sticky collection.
+    GetCurrentIteration()->SetClearSoftReferences(GetGcType() != collector::kGcTypeSticky);
+  }
+```
+
+`art/runtime/gc/collector/semi_space.cc` 甚至明确写了以下两行：
+
+```cpp
+  // Always clear soft references.
+  GetCurrentIteration()->SetClearSoftReferences(true);
+```
+
+所以准确说法是：NativeAlloc 压力检查本身没有统一强制清理 SoftReference；实际是否清理由选中的 collector 及本轮 GC 类型决定。它也不等同于 Java 分配 OOME 慢路径中可能发生的更强尝试。
 
 ## 101. `force_full` 与 reference daemon 的关系
 
@@ -637,7 +655,7 @@ rg -n 'instanceof Cleaner|cl\.clean\(\)|class ReferenceQueueDaemon|enqueuePendin
 
 ## 117. 复读后修正的易混点
 
-已将“malloced也按size显式累加”“Watermark是native硬上限”“GC结束即free完成”“Cleaner运行在FinalizerDaemon”“fence一次保护终身”“free过量会无符号下溢”等说法改正；同时补出 C++ `>300000` 与 Java `>=300000`、LSB编码、old/new折扣和测试 fixture 漏赋值。
+已将“malloced也按size显式累加”“Watermark是native硬上限”“GC结束即free完成”“Cleaner运行在FinalizerDaemon”“fence一次保护终身”“free过量会无符号下溢”等说法改正；同时补出 C++ `>300000` 与 Java `>=300000`、LSB编码、old/new折扣和测试 fixture 漏赋值。再次核源还纠正了“NativeAlloc 传入 `false` 就保证不清 SoftReference”：MarkSweep 非 sticky 和 SemiSpace 可在 collector 内改为清理。
 
 ## 118. 仍然不能由本机制证明的事
 

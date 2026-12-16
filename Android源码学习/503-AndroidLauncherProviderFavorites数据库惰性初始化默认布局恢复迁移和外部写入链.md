@@ -40,7 +40,7 @@ flowchart TD
 
 ## 6. Provider的两个职责不要混写
 
-`onCreate()`只调用MainProcessInitializer；首次query或写操作才调用createDbIfNotExists。进程初始化完成不等于SQLiteOpenHelper创建，更不等于默认布局加载。
+`onCreate()`除Studio构建的调试日志外，只调用`MainProcessInitializer.initialize(...)`，并不创建`DatabaseHelper`；首次需要数据库的query、写操作或`call()`才调用`createDbIfNotExists()`。进程初始化完成不等于SQLiteOpenHelper创建，更不等于默认布局加载。
 
 ## 7. 数据库schema版本是28
 
@@ -84,16 +84,23 @@ restored描述备份恢复/Promise状态，options承载item附加标志。看�
 
 ## 17. Provider onCreate不碰mOpenHelper
 
-字段初始为null，onCreate只做：
+`mOpenHelper`字段初始为null；`onCreate()`的连续源码还包含Studio构建日志，不能把省掉它的缩写当完整方法。摘自`packages/apps/Launcher3/src/com/android/launcher3/LauncherProvider.java:124-134`：
 
 ```java
-public boolean onCreate() {
-    MainProcessInitializer.initialize(getContext().getApplicationContext());
-    return true;
-}
+    @Override
+    public boolean onCreate() {
+        if (FeatureFlags.IS_STUDIO_BUILD) {
+            Log.d(TAG, "Launcher process started");
+        }
+
+        // The content provider exists for the entire duration of the launcher main process and
+        // is the first component to get created.
+        MainProcessInitializer.initialize(getContext().getApplicationContext());
+        return true;
+    }
 ```
 
-因此冷启动日志“Provider创建”不能证明库文件健康。
+Studio日志只说明该分支打印了进程启动信息；这段仍没有打开数据库。因此冷启动日志“Provider创建”不能证明库文件健康。
 
 ## 18. createDbIfNotExists是同步惰性门
 
@@ -518,7 +525,7 @@ DefaultLayoutProviderTest只有4个测试，覆盖远程布局的Hotseat app、�
 
 ## 116. 易错理解一：Provider onCreate会打开数据库
 
-不准确。它只初始化主进程；createDbIfNotExists由首次query/write/call惰性触发。
+不准确。`onCreate()`可打印Studio日志并初始化主进程，却没有调用`createDbIfNotExists()`；后者由首次query/write/call惰性触发。第17节已把原先省略日志分支却写成完整方法的片段恢复成连续源码。
 
 ## 117. 易错理解二：favorites表就是当前屏幕
 

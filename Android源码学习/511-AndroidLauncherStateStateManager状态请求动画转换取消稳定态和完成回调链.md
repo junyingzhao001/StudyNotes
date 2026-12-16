@@ -143,13 +143,17 @@ StateManager只保存`mLastStableState`一个入口，不保存任意长度路�
 
 动画真正start时就会被赋为目标状态；因此动画只走了10%，`isInState(target)`也可能已经为true。
 
-源码把赋值放在start回调，而不是请求入口：
+源码把赋值放在start回调，而不是请求入口；随后还会倒序通知所有`StateListener`。下面是`packages/apps/Launcher3/src/com/android/launcher3/statemanager/StateManager.java:338-345`的完整连续方法：
 
 ```java
-private void onStateTransitionStart(STATE_TYPE state) {
-    mState = state;
-    mActivity.onStateSetStart(mState);
-}
+    private void onStateTransitionStart(STATE_TYPE state) {
+        mState = state;
+        mActivity.onStateSetStart(mState);
+
+        for (int i = mListeners.size() - 1; i >= 0; i--) {
+            mListeners.get(i).onStateTransitionStart(state);
+        }
+    }
 ```
 
 ## 33. mCurrentStableState是成功收口态
@@ -212,17 +216,25 @@ private void onStateTransitionStart(STATE_TYPE state) {
 
 它把duration/flags/interpolator等复制回默认值、targetState置空，取消playback或Animator，清引用并让changeId加一。
 
-关键代码只处理动画账，没有给外层`mState`赋值：
+`StateManager.java:507-522`的连续`reset()`方法只处理动画配置和引用账，没有给外层`mState`赋值；特别注意取消后还会把`currentAnimation`与`playbackController`置空，不能把`changeId++`理解为紧跟在取消调用后面：
 
 ```java
-if (playbackController != null) {
-    playbackController.getAnimationPlayer().cancel();
-    playbackController.dispatchOnCancel();
-} else if (currentAnimation != null) {
-    currentAnimation.setDuration(0);
-    currentAnimation.cancel();
-}
-changeId++;
+        public void reset() {
+            DEFAULT.copyTo(this);
+            targetState = null;
+
+            if (playbackController != null) {
+                playbackController.getAnimationPlayer().cancel();
+                playbackController.dispatchOnCancel();
+            } else if (currentAnimation != null) {
+                currentAnimation.setDuration(0);
+                currentAnimation.cancel();
+            }
+
+            currentAnimation = null;
+            playbackController = null;
+            changeId++;
+        }
 ```
 
 ## 48. reset没有做什么
@@ -480,9 +492,10 @@ Launcher更新WidgetHost resumed、Workspace裁剪、结束ActionMode、移除TR
 public void onStateSetEnd(LauncherState state) {
     super.onStateSetStart(state);
     getAppWidgetHost().setResumed(state == LauncherState.NORMAL);
-    // ...
-}
+    getWorkspace().setClipChildren(!state.hasFlag(FLAG_MULTI_PAGE));
 ```
+
+这里只摘`packages/apps/Launcher3/src/com/android/launcher3/Launcher.java`方法开头的连续语句，代码块尚未到方法右花括号。后面还有action mode、`removeActivityFlags(ACTIVITY_STATE_TRANSITION_ACTIVE)`、辅助功能事件和NORMAL态队列收口。异常点是第一条`super.onStateSetStart(state)`，不是旧示意代码里的省略号。
 
 ## 103. 这处错误可能重复Deferred Resume检查
 

@@ -392,7 +392,16 @@ ART这条通用反调路径用`uint32_t`数组表达DEX vreg式参数。`J`和`D
 
 ## 80. CheckJNI下的参数类型复核
 
-`InvokeWithArgArray`若env启用CheckJNI，会调用`CheckMethodArguments`按完整parameter types验证构造出的word数组；通过后才`method->Invoke`。这能发现把错误对象类型填进`.l`等问题。普通模式省掉这轮昂贵检查，所以同样的bug可能只在CheckJNI立即报错，关闭后晚些崩溃。
+`InvokeWithArgArray`若env启用CheckJNI，会调用`CheckMethodArguments`按完整parameter types检查构造出的word数组，然后执行`method->Invoke`。关键是这里**没有“返回true才调用”**的布尔门：`CheckMethodArguments`返回`void`，发现错误会交给`JniAbortF`。摘自`art/runtime/reflection.cc`的连续调用片段：
+
+```cpp
+  if (UNLIKELY(soa.Env()->IsCheckJniEnabled())) {
+    CheckMethodArguments(soa.Vm(), method->GetInterfaceMethodIfProxy(kRuntimePointerSize), args);
+  }
+  method->Invoke(soa.Self(), args, arg_array->GetNumBytes(), result, shorty);
+```
+
+正常运行时`JniAbortF`走致命日志，因此错误参数不会作为一次正常Java调用继续；但测试可安装abort hook，hook若返回，控制流仍会落到`Invoke`。所以应把CheckJNI理解为诊断/终止机制，而不是可恢复的`bool validateArgs()`。普通模式省掉这轮昂贵检查，同样的bug可能更晚才暴露。
 
 ## 81. `CheckMethodArguments`自己的r48边界
 
@@ -594,9 +603,9 @@ rg -n "InvocationTargetException|ExceptionOccurred|ExceptionCheck|ExceptionClear
 
 先读`jni.h`认清opaque ID与Call family，再读`jni_internal.cc`的Find/Register/Call三组入口；接着读`jni_id_manager`理解pointer/index只是内部表示；然后从`jni_entrypoints.cc`进入`java_vm_ext.cc`追懒查找；最后读`reflection.cc`的ArgArray和`ArtMethod::Invoke`。先画方向，再钻函数，否则很容易从一个同名Invoke跳到Java反射支线。
 
-## 117. 复读后专门修正的十处表述
+## 117. 复读后专门修正的十一处表述
 
-第一，load与bind分开。第二，RegisterNatives后项失败不回滚前项。第三，`!`只被兼容解析并警告，不会启用FastNative。第四，Unregister重置lookup入口而非卸载so。第五，短名始终先试，重载导出短名会有歧义风险。第六，库搜索受ClassLoader allocator过滤。第七，ID可为pointer或奇数index且两类map分离。第八，GetMethodID会初始化类。第九，Nonvirtual/Static基础实现忽略clazz不代表契约允许传错。第十，直接JNI反调保留原异常，不做反射包装。
+第一，load与bind分开。第二，RegisterNatives后项失败不回滚前项。第三，`!`只被兼容解析并警告，不会启用FastNative。第四，Unregister重置lookup入口而非卸载so。第五，短名始终先试，重载导出短名会有歧义风险。第六，库搜索受ClassLoader allocator过滤。第七，ID可为pointer或奇数index且两类map分离。第八，GetMethodID会初始化类。第九，Nonvirtual/Static基础实现忽略clazz不代表契约允许传错。第十，直接JNI反调保留原异常，不做反射包装。第十一，`CheckMethodArguments`没有布尔成功返回，通常由`JniAbortF`终止错误调用；若测试abort hook返回，调用点仍会继续到`ArtMethod::Invoke`。
 
 ## 118. 本章自测题
 

@@ -113,16 +113,17 @@ LTR 从 π 开始并顺时针，RTL 从0开始并逆时针。这样 index 仍按
 
 ## 25. 位置公式的关键源码
 
+下面按原序摘自 `packages/apps/Launcher3/src/com/android/launcher3/folder/ClippedFolderIconLayoutRule.java:116-126`：为只看计算式，省略了这段中穿插的两组解释性注释和空行，因此**不是连续逐字代码**；变量名、常量和运算符保持源码写法。同一方法在这段之前还会重排 index，在后面还有方法收尾。四项时源码先交换 index 2/3，不能直接把原始 index 代入这一段公式。
+
 ```java
-float radius = mRadius * (1 + MAX_RADIUS_DILATION
-        * (curNumItems - 2) / (4 - 2));
-double theta = theta0
-        + index * (2 * Math.PI / curNumItems) * direction;
-float half = (mIconSize * scaleForItem(curNumItems)) / 2;
-result[0] = mAvailableSpace / 2
-        + (float) (radius * Math.cos(theta) / 2) - half;
-result[1] = mAvailableSpace / 2
-        + (float) (-radius * Math.sin(theta) / 2) - half;
+float radius = mRadius * (1 + MAX_RADIUS_DILATION * (curNumItems -
+        MIN_NUM_ITEMS_IN_PREVIEW) / (MAX_NUM_ITEMS_IN_PREVIEW - MIN_NUM_ITEMS_IN_PREVIEW));
+double theta = theta0 + index * (2 * Math.PI / curNumItems) * direction;
+
+float halfIconSize = (mIconSize * scaleForItem(curNumItems)) / 2;
+
+result[0] = mAvailableSpace / 2 + (float) (radius * Math.cos(theta) / 2) - halfIconSize;
+result[1] = mAvailableSpace / 2 + (float) (- radius * Math.sin(theta) / 2) - halfIconSize;
 ```
 
 Y 分量取负是因为数学坐标向上为正，而 Canvas 坐标向下为正。
@@ -145,22 +146,43 @@ Rule始终把它设为0，`drawPreviewItem` 也没有读取这个字段。它是
 
 ## 30. Manager绘制的关键源码
 
+真实绘制分三层：`draw()` 负责背景预览偏移与跨页滑动，`drawParams()` 倒序遍历项目，`drawPreviewItem()` 为单个 Drawable 设置平移/缩放，并按 bounds 归一化。下面是同一文件中的两个**不连续**方法摘录；不是把三个方法合成的一段可执行代码。
+
 ```java
-canvas.translate(bg.basePreviewOffsetX, bg.basePreviewOffsetY);
-for (int i = params.size() - 1; i >= 0; i--) {
-    PreviewItemDrawingParams p = params.get(i);
-    if (!p.hidden) {
-        canvas.save();
-        canvas.translate(p.transX, p.transY);
-        canvas.scale(p.scale, p.scale);
-        p.drawable.draw(canvas);
-        canvas.restore();
+public void drawParams(Canvas canvas, ArrayList<PreviewItemDrawingParams> params,
+        float transX) {
+    canvas.translate(transX, 0);
+    // The first item should be drawn last (ie. on top of later items)
+    for (int i = params.size() - 1; i >= 0; i--) {
+        PreviewItemDrawingParams p = params.get(i);
+        if (!p.hidden) {
+            drawPreviewItem(canvas, p);
+        }
     }
+    canvas.translate(-transX, 0);
 }
-canvas.translate(-bg.basePreviewOffsetX, -bg.basePreviewOffsetY);
 ```
 
-真实源码还会根据 Drawable bounds 再做一次归一化，并用成对 translate 把 Canvas 恢复。
+```java
+private void drawPreviewItem(Canvas canvas, PreviewItemDrawingParams params) {
+    canvas.save();
+    canvas.translate(params.transX, params.transY);
+    canvas.scale(params.scale, params.scale);
+    Drawable d = params.drawable;
+
+    if (d != null) {
+        Rect bounds = d.getBounds();
+        canvas.save();
+        canvas.translate(-bounds.left, -bounds.top);
+        canvas.scale(mIntrinsicIconSize / bounds.width(), mIntrinsicIconSize / bounds.height());
+        d.draw(canvas);
+        canvas.restore();
+    }
+    canvas.restore();
+}
+```
+
+注意 `Drawable` 可能为空，此时不绘制；bounds 归一化也不是可随意省略的视觉细节。`draw()` 还分别绘制当前页与第一页参数，最后用反向 translate 恢复背景偏移，因此不能把这两段理解为完整的 `draw()`。
 
 ## 31. 列表从后向前画
 
@@ -260,8 +282,7 @@ Android Animator取消时会走cancel并随后走end；本类没有 `onAnimation
 
 ```java
 if (anim != null) {
-    if (anim.finalState[1] == transX
-            || anim.finalState[2] == transY
+    if (anim.finalState[1] == transX || anim.finalState[2] == transY
             || anim.finalState[0] == scale) {
         return;
     }

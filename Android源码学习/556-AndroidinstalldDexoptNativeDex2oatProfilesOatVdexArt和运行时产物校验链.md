@@ -81,8 +81,9 @@ native 不重新理解整个 `AndroidPackage`；它信任并验证一组扁平�
 
 ## 8. 第一段关键源码：Installer只是受控Binder包装
 
+以下为 `frameworks/base/services/core/java/com/android/server/pm/Installer.java:371-389` 的连续原文。它属于 system_server 的Java包装层，不是installd进程的实现。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/Installer.java
 public void dexopt(String apkPath, int uid, @Nullable String pkgName, String instructionSet,
         int dexoptNeeded, @Nullable String outputPath, int dexFlags,
         String compilerFilter, @Nullable String volumeUuid, @Nullable String sharedLibraries,
@@ -156,8 +157,9 @@ secondary DEX位于某个用户的私有数据中，Java则传 `ApplicationInfo.
 
 ## 17. 第二段关键源码：primary在Java层先算needed
 
+以下为 `frameworks/base/services/core/java/com/android/server/pm/PackageDexOptimizer.java:275-317` 的连续原文。`DEX_OPT_SKIPPED` 在调用installd前就可返回；异常则被转换成 `DEX_OPT_FAILED`。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/PackageDexOptimizer.java
 @GuardedBy("mInstallLock")
 private int dexOptPath(AndroidPackage pkg, @NonNull PackageSetting pkgSetting, String path,
         String isa, String compilerFilter, boolean profileUpdated, String classLoaderContext,
@@ -177,6 +179,7 @@ private int dexOptPath(AndroidPackage pkg, @NonNull PackageSetting pkgSetting, S
             + " dexoptFlags=" + printDexoptFlags(dexoptFlags)
             + " targetFilter=" + compilerFilter + " oatDir=" + oatDir
             + " classLoaderContext=" + classLoaderContext);
+
     try {
         long startTime = System.currentTimeMillis();
 
@@ -528,8 +531,9 @@ profile-guided filter仍可在无新profile时判断现有产物是否足够新�
 
 ## 68. 第三段关键源码：安装时先准备profile容器
 
+以下为 `frameworks/base/services/core/java/com/android/server/pm/dex/ArtManagerService.java:399-436` 的连续原文。它逐代码路径调用Installer包装层，准备profile容器不等于编译已完成。
+
 ```java
-// frameworks/base/services/core/java/com/android/server/pm/dex/ArtManagerService.java
 public void prepareAppProfiles(
         AndroidPackage pkg, @UserIdInt int user,
         boolean updateReferenceProfileContent) {

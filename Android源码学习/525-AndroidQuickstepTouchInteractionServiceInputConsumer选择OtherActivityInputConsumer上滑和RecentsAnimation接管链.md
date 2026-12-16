@@ -204,11 +204,17 @@ window move slop判断主轴`abs(displacement)>touchSlop`，决定何时开始�
 
 全手势模式写`mSquaredTouchSlop=2*touchSlop²`，有效距离是`√2*touchSlop`；双键模式是`9*touchSlop²`，有效距离是`3*touchSlop`。若touchSlop=10px，门槛约14.1px与30px，不是20px与90px。
 
+下面两段分别摘自 `OtherActivityInputConsumer.java` 的构造器和后面的触摸事件处理方法，**不是同一连续代码块**。构造器用具名常量而非数字字面量；类中`QUICKSTEP_TOUCH_SLOP_RATIO_GESTURAL=2`、`QUICKSTEP_TOUCH_SLOP_RATIO_TWO_BUTTON=9`。
+
 ```java
-float slopMultiplier = mDeviceState.isFullyGesturalNavMode() ? 2 : 9;
+float slopMultiplier = mDeviceState.isFullyGesturalNavMode()
+        ? QUICKSTEP_TOUCH_SLOP_RATIO_GESTURAL
+        : QUICKSTEP_TOUCH_SLOP_RATIO_TWO_BUTTON;
 mTouchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
 mSquaredTouchSlop = slopMultiplier * mTouchSlop * mTouchSlop;
+```
 
+```java
 boolean passedSlop = squaredHypot(displacementX, displacementY)
         >= mSquaredTouchSlop;
 ```
@@ -397,16 +403,20 @@ HOME与RECENTS属于Launcher目标；NEW_TASK与LAST_TASK属于App目标。除HO
 
 上滑主轴速度为负。全手势上滑且横向速度没有主导时HOME；若横向切页意图主导且Shelf未peek则NEW_TASK；其他上滑在RECENTS/NEW_TASK间选择；向应用方向fling则切页时NEW_TASK，否则LAST_TASK。
 
-```java
-boolean isSwipeUp = endVelocity < 0;
-boolean willGoToNewTaskOnSwipeUp = goingToNewTask
-        && Math.abs(velocity.x) > Math.abs(endVelocity);
+以下摘自`packages/apps/Launcher3/quickstep/recents_ui_overrides/src/com/android/quickstep/BaseSwipeUpHandlerV2.java`中fling分支的连续语句；其余分支和末尾overview-disabled修正仍需接着往下读。
 
-if (fullyGestural && isSwipeUp && !willGoToNewTaskOnSwipeUp) {
-    endTarget = HOME;
-} else if (fullyGestural && isSwipeUp && !mIsShelfPeeking) {
-    endTarget = NEW_TASK;
-}
+```java
+            // If swiping at a diagonal, base end target on the faster velocity.
+            boolean isSwipeUp = endVelocity < 0;
+            boolean willGoToNewTaskOnSwipeUp =
+                    goingToNewTask && Math.abs(velocity.x) > Math.abs(endVelocity);
+
+            if (mDeviceState.isFullyGesturalNavMode() && isSwipeUp && !willGoToNewTaskOnSwipeUp) {
+                endTarget = HOME;
+            } else if (mDeviceState.isFullyGesturalNavMode() && isSwipeUp && !mIsShelfPeeking) {
+                // If swiping at a diagonal, base end target on the faster velocity.
+                endTarget = NEW_TASK;
+            }
 ```
 
 ## 86. Overview disabled后的最后修正

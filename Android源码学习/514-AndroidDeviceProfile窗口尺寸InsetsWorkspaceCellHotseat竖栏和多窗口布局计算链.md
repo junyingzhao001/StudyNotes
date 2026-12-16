@@ -169,14 +169,22 @@ iconSize + drawablePadding + text实际高度；text实际高度通过Utilities.
 
 ## 39. 关键源码：高度不足时二次计算
 
+以下逐字摘自`packages/apps/Launcher3/src/com/android/launcher3/DeviceProfile.java`的`updateAvailableDimensions`方法；只保留方法体中的连续语句。
+
 ```java
 updateIconSize(1f, res);
-float usedHeight = cellHeightPx * inv.numRows;
-int maxHeight = availableHeightPx - getTotalWorkspacePadding().y;
+
+// Check to see if the icons fit within the available height.  If not, then scale down.
+float usedHeight = (cellHeightPx * inv.numRows);
+int maxHeight = (availableHeightPx - getTotalWorkspacePadding().y);
 if (usedHeight > maxHeight) {
-    updateIconSize(maxHeight / usedHeight, res);
+    float scale = maxHeight / usedHeight;
+    updateIconSize(scale, res);
 }
+updateAvailableFolderCellDimensions(res);
 ```
+
+第一次用比例1计算，只有`usedHeight > maxHeight`时才缩放；随后仍会计算Folder格子尺寸。先前的简写省掉了`scale`变量和末尾调用，不应被当作逐字源码。
 
 ## 40. getTotalWorkspacePadding有副作用
 

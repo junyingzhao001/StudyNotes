@@ -78,8 +78,9 @@ sequenceDiagram
 
 ## 8. 第一段关键源码：默认ClassLoader是parent-first
 
+以下为 `libcore/ojluni/src/main/java/java/lang/ClassLoader.java:359-383` 的连续原文。`resolve`形参在这个r48默认实现中没有被读取；不能把桌面JDK的对应实现直接移植到这里解释。
+
 ```java
-// libcore/ojluni/src/main/java/java/lang/ClassLoader.java
 protected Class<?> loadClass(String name, boolean resolve)
     throws ClassNotFoundException
 {
@@ -135,8 +136,9 @@ LoadedApk构造的BaseDexClassLoader可携带`sharedLibraryLoaders`。默认链�
 
 ## 13. 第二段关键源码：shared libraries早于自身dexPath
 
+以下为 `libcore/dalvik/src/main/java/dalvik/system/BaseDexClassLoader.java:191-215` 的连续原文。它只描述进入 `findClass()` 后的顺序，parent/boot仍在外层 `loadClass()` 中先尝试。
+
 ```java
-// libcore/dalvik/src/main/java/dalvik/system/BaseDexClassLoader.java
 @Override
 protected Class<?> findClass(String name) throws ClassNotFoundException {
     // First, check whether the class is present in our shared libraries.
@@ -216,8 +218,9 @@ Java ClassLoader决定DEX类身份与查找；第143章一类native namespace决
 
 ## 22. 第三段关键源码：DexFile只吞两类“继续找”异常
 
+以下连续摘自 `libcore/dalvik/src/main/java/dalvik/system/DexFile.java:286-305`。`loadClassBinaryName()`与后面的私有 `defineClass()`相邻，但一个负责转交cookie，另一个才捕获两类“继续找”异常。
+
 ```java
-// libcore/dalvik/src/main/java/dalvik/system/DexFile.java
 public Class loadClassBinaryName(String name, ClassLoader loader, List<Throwable> suppressed) {
     return defineClass(name, loader, mCookie, this, suppressed);
 }

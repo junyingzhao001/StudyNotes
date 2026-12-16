@@ -156,7 +156,14 @@ Region索引越界走Java `StringIndexOutOfBoundsException`；分配失败可pen
 
 ## 34. `GetStringCritical`先做哪件事
 
-它解码String后先问Heap该对象是否movable；若是，非read-barrier配置调用`IncrementDisableMovingGC`，CC/read-barrier配置调用`IncrementDisableThreadFlip`。这一步可能等待正在进行的GC/flip，因此随后用原jstring重新解码对象。之后才按压缩状态决定copy还是直接地址。
+它解码String后先问Heap该对象是否movable；若是，非read-barrier配置调用`IncrementDisableMovingGC`，CC/read-barrier配置调用`IncrementDisableThreadFlip`。这一步可能等待正在进行的GC/flip，但String路径**不是**随后显式调用`soa.Decode(java_string)`：它先用`StackHandleScope`保护局部`s`，并建立`HandleWrapperObjPtr`。`art/runtime/jni/jni_internal.cc`中`GetStringCritical()`的两行连续源码是：
+
+```cpp
+      StackHandleScope<1> hs(soa.Self());
+      HandleWrapperObjPtr<mirror::String> h(hs.NewHandleWrapper(&s));
+```
+
+`HandleWrapperObjPtr`析构时从GC可更新的Handle槽读回当前对象，并写回`s`，所以离开这个内层作用域后再判断压缩状态、取字符地址才安全。相邻的数组`GetPrimitiveArrayCritical()`实现则在等待后明确执行`array = soa.Decode<mirror::Array>(java_array)`；两者解决同一个移动窗口，但手段不同，读源码不要把数组的显式重解码步骤套到String上。
 
 ## 35. 为什么CC只需阻止thread flip
 
@@ -595,9 +602,9 @@ rg -n "class GuardedCopy|kRedZoneSize|CreateGuardedPACopy|ReleaseGuardedPACopy|C
 
 先读`mirror/string.h/.cc`认识真实8/16位布局，再读`jni_internal.cc`的String API；随后读`utf.cc`和String测试核对U+0000、surrogate与4字节输出。数组部分先看Get/Release模板再看Critical；最后读CheckJNI GuardedCopy和DirectByteBuffer Java构造器。先掌握基础实现，再叠加调试包装，最不容易把两层copy写反。
 
-## 117. 复读后专门修正的十处表述
+## 117. 复读后专门修正的十一处表述
 
-第一，r48 supplementary pair输出4字节，不照搬“经典MUTF-8必6字节”。第二，坏输入替换字符是ASCII问号，不是U+FFFD。第三，UTF length不含终止NUL。第四，UTFRegion不补NUL。第五，String Critical压缩路径即使copy也可能已限制移动。第六，普通Elements的movable路径是copy而非pin。第七，ABORT只禁止副本回写，direct不可撤销，且r48相关warning默认关闭。第八，COMMIT后必须再Release。第九，Critical COMMIT在r48有CheckJNI/Heap两账不一致边界。第十，JNI DirectByteBuffer没有Cleaner且capacity只是int。
+第一，r48 supplementary pair输出4字节，不照搬“经典MUTF-8必6字节”。第二，坏输入替换字符是ASCII问号，不是U+FFFD。第三，UTF length不含终止NUL。第四，UTFRegion不补NUL。第五，String Critical压缩路径即使copy也可能已限制移动。第六，普通Elements的movable路径是copy而非pin。第七，ABORT只禁止副本回写，direct不可撤销，且r48相关warning默认关闭。第八，COMMIT后必须再Release。第九，Critical COMMIT在r48有CheckJNI/Heap两账不一致边界。第十，JNI DirectByteBuffer没有Cleaner且capacity只是int。第十一，String Critical等待GC门禁时用`HandleWrapperObjPtr`保护并写回局部`s`；数组Critical才在等待后显式重新解码原`jarray`。
 
 ## 118. 本章自测题
 

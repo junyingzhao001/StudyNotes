@@ -492,7 +492,7 @@ Android的某些`asType`实现让handle对外声明类型变化，同时保留�
 
 ## 74. 第二段真实Java源码：两个方法的声明是假外形
 
-下面来自`MethodHandle.java`。源码表面都是`Object... -> Object`，`@PolymorphicSignature`要求编译器/DEX保留每个调用点自己的真实描述符。
+下面两行分别来自`libcore/ojluni/src/main/java/java/lang/invoke/MethodHandle.java:569`和`libcore/ojluni/src/main/java/java/lang/invoke/MethodHandle.java:606`；它们之间隔着方法文档和其他代码，空行仅表示“并列展示”，不是连续源码。表面都是`Object... -> Object`，`@PolymorphicSignature`要求编译器/DEX保留每个调用点自己的真实描述符。
 
 ```java
     public final native @PolymorphicSignature Object invokeExact(Object... args) throws Throwable;
@@ -692,9 +692,9 @@ handler若直接调用`method.invoke(proxy,args)`可能再次落回handler并递
 
 该数组与最终虚方法顺序一起保存进Proxy Class，运行时用于决定是否包装`UndeclaredThrowableException`。
 
-## 104. 第三段真实Java源码：创建代理对象的最后几步
+## 104. 第三段Java源码按原序节选：创建代理对象的最后几步
 
-下面来自r48 `Proxy.newProxyInstance()`；它先复制接口数组、查/建代理Class，再反射调用统一的`(InvocationHandler)`构造器。
+下面按原序节选自`libcore/ojluni/src/main/java/java/lang/reflect/Proxy.java:859-915`中的`Proxy.newProxyInstance()`；为突出主链，省略了方法中尚未启用的SecurityManager注释块、Android-removed注释和说明性注释，**不是连续逐字源码**。它先复制接口数组、查/建代理Class，再反射调用统一的`(InvocationHandler)`构造器；各代码行仍对应原文件，最后的`}`关闭方法。
 
 ```java
         Objects.requireNonNull(h);
@@ -722,6 +722,7 @@ handler若直接调用`method.invoke(proxy,args)`可能再次落回handler并递
         } catch (NoSuchMethodException e) {
             throw new InternalError(e.toString(), e);
         }
+    }
 ```
 
 变量`ih`在Android移除SecurityManager分支后不再实际参与后续调用；这是上游结构保留，不是第二个handler副本。

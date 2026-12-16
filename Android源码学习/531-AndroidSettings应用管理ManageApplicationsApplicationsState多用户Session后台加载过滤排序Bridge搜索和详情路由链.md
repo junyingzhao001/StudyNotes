@@ -95,28 +95,52 @@ State调用`getProfileIdsWithDisabled(myUserId)`初始化每个同组profile的M
 
 ## 20. Resume多资料取包与筛选的关键源码
 
+下面两段摘自 `ApplicationsState.doResumeIfNeededLocked()`，中间隔着配置变化时清理/复用 `AppEntry` 的逻辑，并非一段连续可编译的方法。特别注意每个 profile 的查询都在 `try/catch` 内：一个用户查询失败会记录错误，循环仍可继续处理其他 profile。
+
 ```java
 for (UserInfo user : mUm.getProfiles(UserHandle.myUserId())) {
-    if (mEntriesMap.indexOfKey(user.id) < 0) {
-        mEntriesMap.put(user.id, new HashMap<>());
+    try {
+        // If this user is new, it needs a map created.
+        if (mEntriesMap.indexOfKey(user.id) < 0) {
+            mEntriesMap.put(user.id, new HashMap<>());
+        }
+        @SuppressWarnings("unchecked")
+        ParceledListSlice<ApplicationInfo> list =
+                mIpm.getInstalledApplications(
+                        user.isAdmin() ? mAdminRetrieveFlags : mRetrieveFlags,
+                        user.id);
+        mApplications.addAll(list.getList());
+    } catch (Exception e) {
+        Log.e(TAG, "Error during doResumeIfNeededLocked", e);
     }
-    ParceledListSlice<ApplicationInfo> list =
-            mIpm.getInstalledApplications(
-                    user.isAdmin() ? mAdminRetrieveFlags : mRetrieveFlags,
-                    user.id);
-    mApplications.addAll(list.getList());
 }
+```
 
+```java
 for (int i = 0; i < mApplications.size(); i++) {
     final ApplicationInfo info = mApplications.get(i);
-    if (!info.enabled
-            && info.enabledSetting
-            != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER) {
-        mApplications.remove(i--);
-        continue;
+    // Need to trim out any applications that are disabled by
+    // something different than the user.
+    if (!info.enabled) {
+        if (info.enabledSetting != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER) {
+            mApplications.remove(i);
+            i--;
+            continue;
+        }
+        mHaveDisabledApps = true;
     }
     if (isHiddenModule(info.packageName)) {
         mApplications.remove(i--);
+        continue;
+    }
+    if (!mHaveInstantApps && AppUtils.isInstant(info)) {
+        mHaveInstantApps = true;
+    }
+
+    int userId = UserHandle.getUserId(info.uid);
+    final AppEntry entry = mEntriesMap.get(userId).get(info.packageName);
+    if (entry != null) {
+        entry.info = info;
     }
 }
 ```
@@ -252,7 +276,29 @@ entry刚创建时`hasLauncherEntry/isHomeApp`默认false；MSG_LOAD_HOME_APP与M
 
 ## 47. 失败可能卡住本轮自动size链
 
-查询失败时调用observer(null,false)，observer开头因`succeeded=false`直接return；它没有清`mCurComputingSizePkg`、没有重排MSG_LOAD_SIZES，也没把running改false。用户Map已被删除时也在清current前return。于是本轮自动size串行器会停在这个包；后续完整resume会把current清空，成功且恰好匹配current的统计回调也可能解开，但当前失败分支自身没有恢复动作。
+这里的“失败”要先限定范围：`ApplicationsState.java:1311-1317`明确捕获`NameNotFoundException | IOException`，记录日志后调用`mStatsObserver.onGetStatsCompleted(null, false)`；不能据此推断所有异常都会走同一个恢复分支。Observer入口的`frameworks/base/packages/SettingsLib/src/com/android/settingslib/applications/ApplicationsState.java:1354-1358`连续原文是：
+
+```java
+public void onGetStatsCompleted(PackageStats stats, boolean succeeded) {
+    if (!succeeded) {
+        // There is no meaningful information in stats if the call failed.
+        return;
+    }
+```
+
+因此失败回调还没走到后面清`mCurComputingSizePkg`并发送下一条`MSG_LOAD_SIZES`的代码。即使又排入一条size消息，入口的`ApplicationsState.java:1265-1271`也会被仍非空的current拦住：
+
+```java
+if (mCurComputingSizePkg != null) {
+    if (DEBUG_LOCKING) {
+        Log.v(TAG,
+                "MSG_LOAD_SIZES releasing: currently computing");
+    }
+    return;
+}
+```
+
+可以把它想成一张“正在统计包A”的占用牌：失败回调直接退出，牌没取下；后续MSG_LOAD_SIZES看牌仍在，也直接退出。用户Map已被删除时的成功回调同样在清current前return。源码`doResumeIfNeededLocked()`会在完整resume时重置current；若后来有成功且恰好匹配current的统计回调，也可能解开。但**这两个是其他路径的恢复机会**，不是上述失败分支自己完成了恢复。
 
 ## 48. Session rebuild始终是异步API
 
@@ -356,22 +402,30 @@ BaseBridge的MSG_LOAD_ALL可以因resume、load entries complete和package chang
 
 ## 73. Adapter组合Filter与Comparator的关键源码
 
+以下摘自 `ManageApplications.ApplicationsAdapter.rebuild()` 的两处**不连续**原文：先组合过滤器，中间按 `mLastSortMode` 选择比较器，最后把过滤与排序任务投到后台。原先把三步压成一段容易误以为 `comparatorObj` 在这里尚未赋值。
+
 ```java
 filterObj = mAppFilter.getFilter();
 if (mCompositeFilter != null) {
     filterObj = new CompoundFilter(filterObj, mCompositeFilter);
 }
 if (!mManageApplications.mShowSystem) {
-    filterObj = new CompoundFilter(filterObj,
-            LIST_TYPES_WITH_INSTANT.contains(mManageApplications.mListType)
-                    ? ApplicationsState.FILTER_DOWNLOADED_AND_LAUNCHER_AND_INSTANT
-                    : ApplicationsState.FILTER_DOWNLOADED_AND_LAUNCHER);
+    if (LIST_TYPES_WITH_INSTANT.contains(mManageApplications.mListType)) {
+        filterObj = new CompoundFilter(filterObj,
+                ApplicationsState.FILTER_DOWNLOADED_AND_LAUNCHER_AND_INSTANT);
+    } else {
+        filterObj = new CompoundFilter(filterObj,
+                ApplicationsState.FILTER_DOWNLOADED_AND_LAUNCHER);
+    }
 }
+```
 
-final AppFilter finalFilterObj = new CompoundFilter(
-        filterObj, ApplicationsState.FILTER_NOT_HIDE);
-ThreadUtils.postOnBackgroundThread(() ->
-        mSession.rebuild(finalFilterObj, comparatorObj, false));
+```java
+final AppFilter finalFilterObj = new CompoundFilter(filterObj,
+        ApplicationsState.FILTER_NOT_HIDE);
+ThreadUtils.postOnBackgroundThread(() -> {
+    mSession.rebuild(finalFilterObj, comparatorObj, false);
+});
 ```
 
 这段最适合手算某个应用为何出现：从Spinner开始，逐层验证每个AND条件，而不是只看一个Filter名字。
@@ -479,12 +533,16 @@ sequenceDiagram
 
 ## 95. 跨用户启动的关键源码
 
+以下连续摘自 `AppInfoBase.startAppInfoFragment()`，补回来源埋点与标题资源的传递。UID 同时放进参数和用于计算目标 UserHandle；真正切换用户仍靠 `SubSettingLauncher` 的跨用户启动路径。
+
 ```java
 args.putString(AppInfoBase.ARG_PACKAGE_NAME, pkg);
 args.putInt(AppInfoBase.ARG_PACKAGE_UID, uid);
 
 new SubSettingLauncher(source.getContext())
         .setDestination(fragment.getName())
+        .setSourceMetricsCategory(sourceMetricsCategory)
+        .setTitleRes(titleRes)
         .setArguments(args)
         .setUserHandle(new UserHandle(UserHandle.getUserId(uid)))
         .setResultListener(source, request)

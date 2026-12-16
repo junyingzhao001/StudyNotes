@@ -197,7 +197,15 @@ normal与Fast都从`JNIEnvExt`读取旧`LocalRefCookie`保存为32位值，再�
 
 ## 36. 为什么需要“旧cookie”和“当前top”两个值
 
-`LocalRefCookie`可能来自外层native调用或显式LocalFrame；`GetLocalsSegmentState()`则表示此刻IRT top/hole边界。进入新native调用要先记住外层cookie，再把当前top定为本层起点。退出时先把locals裁到本层起点，再恢复外层cookie，嵌套upcall/downcall才不会互相删除local refs。
+`LocalRefCookie`可能来自外层native调用或显式LocalFrame；`GetLocalsSegmentState()`取的是此刻IRT的**top索引**，不是“top加hole数”的组合。`art/runtime/indirect_reference_table.h`对cookie的真实定义只有一个字段：
+
+```cpp
+struct IRTSegmentState {
+  uint32_t top_index;
+};
+```
+
+当前段的hole数单独缓存于IRT的`current_num_holes_`，必要时才扫描恢复；它不随32位cookie传过JNI桥。进入新native调用时先保存外层cookie，再以当前top作为本层bottom；退出时把locals的top裁到本层bottom，再恢复外层cookie。由此可直接解释为什么编译stub只需传回一个32位值，而不能把它误看成“引用个数加空洞数”的快照。
 
 ## 37. normal Start的状态切换
 
@@ -657,7 +665,7 @@ echo 'PASS: GoToRunnable、解锁、Decode结果和pop的依赖关系可从源�
 
 ## 118. 复读后重点修正的表述
 
-初稿最容易把Fast说成“没有引用桥”、把Critical说成“绝对不能懒查找”、把synchronized Fast说成“底层支持所以可用”、把对象结果说成“一回来立刻Decode”。按r48复核后改为：Fast保留HandleScope/local段和JNIEnv；Critical公开合同要求显式注册但架构有内部lookup机制且generic旁有FIXME；sync Fast只是部分代码兼容而整体不受支持；同步引用返回先解锁、但两者都严格早于pop。
+初稿最容易把Fast说成“没有引用桥”、把Critical说成“绝对不能懒查找”、把synchronized Fast说成“底层支持所以可用”、把对象结果说成“一回来立刻Decode”。按r48复核后改为：Fast保留HandleScope/local段和JNIEnv；Critical公开合同要求显式注册但架构有内部lookup机制且generic旁有FIXME；sync Fast只是部分代码兼容而整体不受支持；同步引用返回先解锁、但两者都严格早于pop。本轮再修正“cookie包含top和hole边界”：r48的`IRTSegmentState`只有`top_index`，hole数是IRT内部缓存，不写进JNI桥保存的32位cookie。
 
 ## 119. 本章最终记忆模型
 
